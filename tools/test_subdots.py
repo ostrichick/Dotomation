@@ -58,6 +58,9 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=
     )
 
 
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_raw(url, method="GET", body=None, headers=None, timeout=10.0):
     data = json.dumps(body).encode("utf-8") if isinstance(body, (dict, list)) else body
     hdrs = dict(headers or {})
@@ -65,7 +68,7 @@ def http_raw(url, method="GET", body=None, headers=None, timeout=10.0):
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         with exc:
@@ -156,6 +159,50 @@ class TestHubLifecycleAndSecurity(HubTestBase):
                 self.assertEqual((error.status, error.code), (503, "HTTP_503"))
                 # Retaining the diagnostic must not keep the partially read response open.
                 self.assertTrue(error.__cause__.closed)
+            finally:
+                thread.join(timeout=6)
+
+    def test_abortable_http_post_closes_oversized_response_stream(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(503)
+                self.send_header("Content-Length", str(sd.MAX_HTTP_BODY_BYTES + 16))
+                self.end_headers()
+                self.wfile.write(b"y" * (sd.MAX_HTTP_BODY_BYTES + 16))
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.timeout = 5
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            holder = {"closed": False, "conn": None}
+            lock = threading.Lock()
+            captured = []
+            orig_conn_cls = sd.http.client.HTTPConnection
+
+            class SpyConn(orig_conn_cls):
+                def getresponse(self, *args, **kwargs):
+                    resp = super().getresponse(*args, **kwargs)
+                    captured.append(resp)
+                    return resp
+
+            try:
+                with mock.patch.object(sd.http.client, "HTTPConnection", SpyConn):
+                    with self.assertRaises(sd.HubError) as caught:
+                        sd._abortable_http_post(
+                            f"http://127.0.0.1:{server.server_port}",
+                            "/agent/watch",
+                            {},
+                            5.0,
+                            holder,
+                            lock,
+                        )
+                self.assertEqual((caught.exception.status, caught.exception.code), (502, "RESPONSE_TOO_LARGE"))
+                self.assertEqual(len(captured), 1)
+                self.assertTrue(captured[0].closed)
             finally:
                 thread.join(timeout=6)
 

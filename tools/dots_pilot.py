@@ -2076,13 +2076,10 @@ def _wgpt_standing_state(data_dir, rt):
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with _open_https_no_redirect(req, timeout=5) as resp:
             text = resp.read(1024 * 1024).decode("utf-8", "replace")
         data_lines = [ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:")]
         served = json.loads(data_lines[-1] if data_lines else text)["result"].get("instructions") or ""
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        return file_text, None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return file_text, None
     return file_text, served.split(WGPT_STANDING_MARKER, 1)[1].strip() if WGPT_STANDING_MARKER in served else ""
