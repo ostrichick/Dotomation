@@ -781,7 +781,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _open_https_no_redirect(req, timeout=10):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-    return opener.open(req, timeout=timeout)
+    try:
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # No caller consumes error bodies. Release the response even if the caller keeps the exception.
+        exc.close()
+        raise
 
 
 def _validate_webhook_url(url):
@@ -886,8 +891,7 @@ def _cdp_send_aside(cdp_url, target_url, message, timeout=15):
     url_host = f"[{host}]" if ":" in host else host
     list_url = f"{scheme}://{url_host}:{port}/json/list"
     req = urllib.request.Request(list_url, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
-    with opener.open(req, timeout=timeout) as resp:
+    with _open_https_no_redirect(req, timeout=timeout) as resp:
         tabs = json.loads(resp.read(MAX_JSON_BYTES).decode("utf-8"))
     if not isinstance(tabs, list):
         raise RuntimeError("unexpected CDP /json/list response")
@@ -1864,10 +1868,9 @@ def _cdp_unreachable(cdp_url, timeout=3):
     """None when a browser answers the loopback DevTools endpoint's /json/version, else why not."""
     scheme, host, port = _validate_cdp_url(cdp_url)
     url_host = f"[{host}]" if ":" in host else host
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
     try:
-        with opener.open(urllib.request.Request(f"{scheme}://{url_host}:{port}/json/version", method="GET"),
-                         timeout=timeout) as resp:
+        req = urllib.request.Request(f"{scheme}://{url_host}:{port}/json/version", method="GET")
+        with _open_https_no_redirect(req, timeout=timeout) as resp:
             doc = json.loads(resp.read(MAX_JSON_BYTES).decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError) as exc:
         return _clean_oneline(f"{exc.__class__.__name__}: {exc}")[:160]
@@ -2077,6 +2080,9 @@ def _wgpt_standing_state(data_dir, rt):
             text = resp.read(1024 * 1024).decode("utf-8", "replace")
         data_lines = [ln[5:].strip() for ln in text.splitlines() if ln.startswith("data:")]
         served = json.loads(data_lines[-1] if data_lines else text)["result"].get("instructions") or ""
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return file_text, None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return file_text, None
     return file_text, served.split(WGPT_STANDING_MARKER, 1)[1].strip() if WGPT_STANDING_MARKER in served else ""
