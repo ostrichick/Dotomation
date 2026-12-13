@@ -11260,7 +11260,8 @@ def http_post(hub_url: str, route: str, payload: Dict[str, Any], timeout: float 
                 raise HubError("RESPONSE_TOO_LARGE", "hub response exceeded size limit", status=502)
             return json.loads(raw_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raw = exc.read(MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")
+        with exc:
+            raw = exc.read(MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")
         try:
             doc = json.loads(raw)
         except ValueError:
@@ -11861,18 +11862,18 @@ def _abortable_http_post(
         conn_holder["conn"] = conn
     try:
         conn.request("POST", path, body=body, headers={"Content-Type": "application/json", "Connection": "close"})
-        resp = conn.getresponse()
-        raw_bytes = resp.read(MAX_HTTP_BODY_BYTES + 1)
-        if len(raw_bytes) > MAX_HTTP_BODY_BYTES:
-            raise HubError("RESPONSE_TOO_LARGE", "hub response exceeded size limit", status=502)
-        raw = raw_bytes.decode("utf-8", errors="replace")
-        if resp.status < 200 or resp.status >= 300:
-            try:
-                doc = json.loads(raw)
-            except (ValueError, RecursionError):
-                doc = {"error": raw, "code": f"HTTP_{resp.status}"}
-            raise HubError(doc.get("code", f"HTTP_{resp.status}"), doc.get("error", raw), status=resp.status, extra=doc)
-        return json.loads(raw)
+        with conn.getresponse() as resp:
+            raw_bytes = resp.read(MAX_HTTP_BODY_BYTES + 1)
+            if len(raw_bytes) > MAX_HTTP_BODY_BYTES:
+                raise HubError("RESPONSE_TOO_LARGE", "hub response exceeded size limit", status=502)
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            if resp.status < 200 or resp.status >= 300:
+                try:
+                    doc = json.loads(raw)
+                except (ValueError, RecursionError):
+                    doc = {"error": raw, "code": f"HTTP_{resp.status}"}
+                raise HubError(doc.get("code", f"HTTP_{resp.status}"), doc.get("error", raw), status=resp.status, extra=doc)
+            return json.loads(raw)
     except HubError:
         raise
     except (ValueError, RecursionError, http.client.HTTPException, TimeoutError, socket.timeout, OSError) as exc:

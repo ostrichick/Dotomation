@@ -5,6 +5,7 @@ anti-spin interventions, Reverse/Stdio MCP, and .dots-ops/ compatibility."""
 from __future__ import annotations
 
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -57,6 +58,9 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=
     )
 
 
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_raw(url, method="GET", body=None, headers=None, timeout=10.0):
     data = json.dumps(body).encode("utf-8") if isinstance(body, (dict, list)) else body
     hdrs = dict(headers or {})
@@ -64,10 +68,11 @@ def http_raw(url, method="GET", body=None, headers=None, timeout=10.0):
         hdrs["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read().decode("utf-8", errors="replace")
+        with exc:
+            return exc.code, exc.read().decode("utf-8", errors="replace")
 
 
 def wait_until(pred, timeout=5.0, step=0.02):
@@ -131,6 +136,76 @@ class HubTestBase(unittest.TestCase):
 
 
 class TestHubLifecycleAndSecurity(HubTestBase):
+    def test_http_post_closes_error_response_after_bounded_read(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(503)
+                self.send_header("Content-Length", str(sd.MAX_HTTP_BODY_BYTES + 1))
+                self.end_headers()
+                self.wfile.write(b"x" * (sd.MAX_HTTP_BODY_BYTES + 1))
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.timeout = 5
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(sd.HubError) as caught:
+                    sd.http_post(f"http://127.0.0.1:{server.server_port}", "/agent/heartbeat", {}, timeout=5)
+                error = caught.exception
+                self.assertEqual((error.status, error.code), (503, "HTTP_503"))
+                # Retaining the diagnostic must not keep the partially read response open.
+                self.assertTrue(error.__cause__.closed)
+            finally:
+                thread.join(timeout=6)
+
+    def test_abortable_http_post_closes_oversized_response_stream(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(503)
+                self.send_header("Content-Length", str(sd.MAX_HTTP_BODY_BYTES + 16))
+                self.end_headers()
+                self.wfile.write(b"y" * (sd.MAX_HTTP_BODY_BYTES + 16))
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.timeout = 5
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            holder = {"closed": False, "conn": None}
+            lock = threading.Lock()
+            captured = []
+            orig_conn_cls = sd.http.client.HTTPConnection
+
+            class SpyConn(orig_conn_cls):
+                def getresponse(self, *args, **kwargs):
+                    resp = super().getresponse(*args, **kwargs)
+                    captured.append(resp)
+                    return resp
+
+            try:
+                with mock.patch.object(sd.http.client, "HTTPConnection", SpyConn):
+                    with self.assertRaises(sd.HubError) as caught:
+                        sd._abortable_http_post(
+                            f"http://127.0.0.1:{server.server_port}",
+                            "/agent/watch",
+                            {},
+                            5.0,
+                            holder,
+                            lock,
+                        )
+                self.assertEqual((caught.exception.status, caught.exception.code), (502, "RESPONSE_TOO_LARGE"))
+                self.assertEqual(len(captured), 1)
+                self.assertTrue(captured[0].closed)
+            finally:
+                thread.join(timeout=6)
+
     def test_hub_start_permissions_socket_fallback_and_persistence_across_restart(self):
         # Create a very long path so macOS sun_path (>96 bytes) exercises /tmp/sd-<hash>/c.sock fallback.
         long_dir = os.path.join(self._tmp.name, "x" * 95, "subdots")

@@ -427,9 +427,45 @@ class DotsPilotTests(unittest.TestCase):
                 dp._open_https_no_redirect(req, timeout=3)
             self.assertEqual(ctx.exception.code, 302)
             self.assertIn("redirect refused", str(ctx.exception))
+            self.assertTrue(ctx.exception.closed)
         finally:
             redir_sock.close()
             rth.join(timeout=2.0)
+
+    def test_wgpt_standing_state_ignores_proxy_refuses_redirects_and_closes_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            _write_json(os.path.join(td, "config.json"), {"mcp": {"instructions": f"head\n{dp.WGPT_STANDING_MARKER}\npinned"}})
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    if self.path == "/redir":
+                        self.send_response(302)
+                        self.send_header("Location", "https://evil.example/leak")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    else:
+                        self.send_response(503)
+                        self.send_header("Content-Length", "32")
+                        self.end_headers()
+                        self.wfile.write(b"x" * 32)
+
+                def log_message(self, *args):
+                    pass
+
+            with http.server.HTTPServer(("127.0.0.1", 0), Handler) as server:
+                server.timeout = 5
+                for route in ("/redir", "/err"):
+                    t = threading.Thread(target=server.handle_request, daemon=True)
+                    t.start()
+                    try:
+                        rt = {"mcp": {"core": f"http://127.0.0.1:{server.server_port}{route}"}}
+                        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}):
+                            file_text, served = dp._wgpt_standing_state(td, rt)
+                        self.assertIn(dp.WGPT_STANDING_MARKER, file_text)
+                        self.assertIsNone(served)
+                    finally:
+                        t.join(timeout=5)
 
     def test_render_service_and_loopback_cdp_aside(self):
         run_pilot(["init", "--dot", "REM17", "--project", "p", "--ops-base", self.ops_base], self.pilot_dir)

@@ -5812,7 +5812,8 @@ class UpdateSource(urllib.request.HTTPRedirectHandler):
         loopback = ("127.0.0.1", "localhost")
         self.api = override if update_url_allowed(override, loopback) else UPDATE_API
         self.loopback = tuple(host for host in loopback if host == urllib.parse.urlsplit(self.api).hostname)
-        self.opener = urllib.request.build_opener(self)
+        handlers = [urllib.request.ProxyHandler({}), self] if self.loopback else [self]
+        self.opener = urllib.request.build_opener(*handlers)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # urllib otherwise drains the redirect body without a size limit.
