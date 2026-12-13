@@ -11260,7 +11260,8 @@ def http_post(hub_url: str, route: str, payload: Dict[str, Any], timeout: float 
                 raise HubError("RESPONSE_TOO_LARGE", "hub response exceeded size limit", status=502)
             return json.loads(raw_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        raw = exc.read(MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")
+        with exc:
+            raw = exc.read(MAX_HTTP_BODY_BYTES).decode("utf-8", errors="replace")
         try:
             doc = json.loads(raw)
         except ValueError:

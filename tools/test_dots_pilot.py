@@ -427,6 +427,7 @@ class DotsPilotTests(unittest.TestCase):
                 dp._open_https_no_redirect(req, timeout=3)
             self.assertEqual(ctx.exception.code, 302)
             self.assertIn("redirect refused", str(ctx.exception))
+            self.assertTrue(ctx.exception.closed)
         finally:
             redir_sock.close()
             rth.join(timeout=2.0)
