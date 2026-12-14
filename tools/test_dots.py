@@ -2462,6 +2462,16 @@ class InitTests(Base):
         self.assertEqual(d.load_json(os.path.join(base2, "dots.json"))["mode"], "sub-dots")
         self.assertIn("subdots.py", buf2.getvalue())
 
+    def test_first_init_nudges_star_once(self):
+        sub_base = os.path.join(self.base, "star-nudge")
+        first = run(["init", "--yes", "--mode", "dots-only", "--base", sub_base, "--dot", "DOT-1"], sub_base)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(d.DOTOMATION_REPO_URL, first.stdout)
+        second = run(["init", "--yes", "--mode", "dots-only", "--base", sub_base, "--dot", "DOT-1"], sub_base)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotIn(d.DOTOMATION_REPO_URL, second.stdout)
+        self.assertFalse(d.nudge_star_once(False))
+
 
 
 class WithoutConfigTests(Base):

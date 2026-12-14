@@ -1940,6 +1940,21 @@ class DotsPilotTests(unittest.TestCase):
         self.assertIn("item-1", stuck[0])
         self.assertIn("loop enqueue DOT-A work", stuck[0])
 
+    def test_first_pilot_init_nudges_star_once(self):
+        first = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                          self.pilot_dir)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn(dp.DOTOMATION_REPO_URL, first.stdout)
+        second = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic"],
+                           self.pilot_dir)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotIn(dp.DOTOMATION_REPO_URL, second.stdout)
+        forced = run_pilot(["init", "--dot", "DOT-A", "--project", "p", "--ops-base", self.ops_base, "--preset", "generic", "--force"],
+                           self.pilot_dir)
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        self.assertNotIn(dp.DOTOMATION_REPO_URL, forced.stdout)
+        self.assertFalse(dp._nudge_star_once(False))
+
 
 if __name__ == "__main__":
     unittest.main()

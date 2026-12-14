@@ -129,6 +129,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 VERSION = "1.7.1"
+DOTOMATION_REPO_URL = "https://github.com/remorser58/dotomation"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
@@ -4457,7 +4458,15 @@ def init(a):
     print(f"INIT config {path} ({'unchanged' if current == data else 'written'})")
     brief(base, cfg["dots"], cfg["projects"], cfg, os.path.abspath(__file__))
     dot_rules_after_install(base, sys.stdout)
+    nudge_star_once(current is None)
     a.base = base
+
+
+def nudge_star_once(first_init):
+    if not first_init:
+        return False
+    print(f"★ Dotomation(닷동화)이 도움이 되셨다면 GitHub Star로 응원해 주세요: {DOTOMATION_REPO_URL}", flush=True)
+    return True
 
 def tool_memory(dot, agent):
     """True when this agent already has the memory file `tick` would have written: v1, its own name,

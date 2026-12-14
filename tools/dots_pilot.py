@@ -48,6 +48,7 @@ import urllib.request
 from xml.sax.saxutils import escape as xml_escape
 
 VERSION = "1.7.1"
+DOTOMATION_REPO_URL = "https://github.com/remorser58/dotomation"
 DEFAULT_IDLE_MAX_AGE_MIN = 1440
 WGPT_MAX_INSTRUCTIONS_CHARS = 3800
 
@@ -2244,6 +2245,7 @@ def cmd_init(args):
         cfg["recovery"] = recovery_cfg
 
     cfg_path = os.path.join(pilot_dir, "config.json")
+    first_pilot_init = not os.path.lexists(cfg_path)
     apply_sha = dots_sha
     if os.path.lexists(cfg_path) and not args.force:
         print(f"PILOT_INIT_KEPT config={cfg_path} (pass --force to overwrite)", flush=True)
@@ -2263,7 +2265,15 @@ def cmd_init(args):
             print(f"PILOT_TRACK_READY {dot}/{item['track']}", flush=True)
     else:
         print(f"PILOT_TRACKS_SKIPPED {dot}", flush=True)
+    _nudge_star_once(first_pilot_init)
     return 0
+
+
+def _nudge_star_once(first_init):
+    if not first_init:
+        return False
+    print(f"★ Dotomation(닷동화)이 도움이 되셨다면 GitHub Star로 응원해 주세요: {DOTOMATION_REPO_URL}", flush=True)
+    return True
 
 
 def cmd_apply_tracks(args):
