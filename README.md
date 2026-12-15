@@ -2,6 +2,10 @@
 
 [English](docs/i18n/README.en.md) | [日本語](docs/i18n/README.ja.md) | [한국어](docs/i18n/README.ko.md) | [简体中文](docs/i18n/README.zh-CN.md)
 
+<p align="center">
+  <a href="https://chatgpt.com/"><img src="dots.webp" alt="ChatGPT logo on a blue and orange gradient" width="80%"></a>
+</p>
+
 Dotomation (닷동화, also called 닷쫀쿠) is a Python toolkit for coordinating Dots agents through direct mail, progress records, role prompts, checkpointed work loops, and an optional reverse MCP bridge. Choose `dots-only` or `sub-dots` using the mode guides below.
 
 Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하나를 선택해 세팅하고, `dbc-hbin/omp-superkit@93982d9f`의 **SUPER/Superstack 워크플로우**와 **역할별 GPT-6.3 Astra v2 서브에이전트 프롬프트**를 **코드·훅·커넥터 지침·VM 워치독 수준으로 강제**하는 키트다. `python3 tools/dots.py init`을 실행하거나 아래 모드 문서를 보고 **1번(`dots-only`)** 과 **2번(`sub-dots`)** 중 하나를 고른다.
