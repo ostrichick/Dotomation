@@ -538,6 +538,86 @@ def iso_utc(ts: Optional[float] = None) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# ---------------------------------------------------------------------------
+# mneMopi conversation capture (mail-type chat messages, never harness/tool chatter)
+# ---------------------------------------------------------------------------
+
+MEMORY_BOT = "dots"
+MEMORY_WRITER_ENV = "OMATION_MEMORY_WRITER"
+MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory"
+MEMORY_WRITER_TIMEOUT_S = 10.0
+MEMORY_USER_KINDS = ("task", "steer", "interrupt", "question", "answer", "review", "note")
+MEMORY_ASSISTANT_KINDS = ("answer", "question", "result", "block", "note")
+
+
+def _memory_managed_request(request_id: Any) -> bool:
+    """True for a Bot Hub managed dispatch key (bothub-<job uuid>); that hub owns the recording."""
+    return isinstance(request_id, str) and request_id.startswith("bothub-")
+
+
+def _memory_writer_path() -> Tuple[Optional[str], Optional[str]]:
+    """(path, warning) for the trusted local mneMopi writer; None path with None warning means absent/disabled."""
+    raw = os.environ.get(MEMORY_WRITER_ENV)
+    if raw is not None:
+        if raw == "off":
+            return None, None
+        if not os.path.isabs(raw):
+            return None, f"memory writer skipped: {MEMORY_WRITER_ENV} must be an absolute path"
+        path = raw
+    else:
+        path = os.path.expanduser(MEMORY_WRITER_DEFAULT)
+    try:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path, None
+    except (OSError, ValueError):
+        pass
+    if raw is not None:
+        return None, "memory writer skipped: not an executable file"
+    return None, None
+
+
+def _memory_session_key(project: Any, agent_id: Any) -> str:
+    return f"{project}:{agent_id}"
+
+
+def _memory_capture(
+    role: str, project: Any, agent_id: Any, mid: str, body: str, cwd: Optional[str] = None
+) -> Optional[str]:
+    """Best-effort capture of one mail-type role event. Returns a concise nonsecret warning, or None."""
+    try:
+        writer, warning = _memory_writer_path()
+        if warning or not writer:
+            return warning
+        text = redact(body)
+        if not text.strip():
+            return None
+        session = _memory_session_key(project, agent_id)
+        payload: Dict[str, Any] = {
+            "bot": MEMORY_BOT,
+            "id": f"{session}:{mid}",
+            role: text,
+            "cwd": os.path.abspath(cwd or os.getcwd()),
+            "session": session,
+        }
+        data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        proc = subprocess.run(
+            [writer],
+            input=data,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=MEMORY_WRITER_TIMEOUT_S,
+            shell=False,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return f"memory writer failed (exit {proc.returncode})"
+        return None
+    except subprocess.TimeoutExpired:
+        return "memory writer timed out"
+    except Exception as exc:
+        return f"memory writer failed ({exc.__class__.__name__})"
+
+
 def new_msg_id() -> str:
     return f"m-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{secrets.token_hex(2)}"
 
@@ -5349,18 +5429,23 @@ class HubCore:
         deferred_exc: Optional[HubError] = None
         deferred_failed: List[Dict[str, Any]] = []
         prior: Optional[sqlite3.Row] = None
+        parent_row: Optional[Dict[str, Any]] = None
+        memory_workspace = ""
         with self.ledger.tx() as conn:
             agent = self._verify_epoch_locked(conn, agent_id, epoch, session_token)
             contract = self._get_contract_locked(conn, agent_id)
+            memory_workspace = str((contract or {}).get("workspace_root") or "")
             dot_name = agent.get("dot")
             project = validate_token("project", params.get("project") or agent.get("project") or "default")
             if re_id:
                 parent = conn.execute(
-                    "SELECT id FROM messages WHERE id = ? AND agent_id = ? AND direction = 'to_agent'",
+                    "SELECT id, request_id, kind, project, agent_id FROM messages "
+                    "WHERE id = ? AND agent_id = ? AND direction = 'to_agent'",
                     (re_id, agent_id),
                 ).fetchone()
                 if parent is None:
                     raise HubError("INVALID_RE", f"re_id {re_id!r} not found in {agent_id} inbox", status=404)
+                parent_row = dict(parent)
             elif kind in REPLY_WAITS:
                 if not refs:
                     raise ValueError(f"{kind} without --re requires at least one --ref")
@@ -5474,6 +5559,20 @@ class HubCore:
 
         self._notify_unacked_failures(agent_id, failed, dot=dot_name or "")
         self.wake_hub.wake_events()
+        memory_warning: Optional[str] = None
+        if prior is None and kind in MEMORY_ASSISTANT_KINDS:
+            parent_managed = parent_row is not None and _memory_managed_request(parent_row.get("request_id"))
+            parent_chat = parent_row is None or parent_row.get("kind") in MEMORY_USER_KINDS
+            if not parent_managed and parent_chat:
+                if parent_row is not None:
+                    mem_project = parent_row.get("project") or msg_row.get("project") or project
+                    mem_agent = parent_row.get("agent_id") or msg_row.get("agent_id") or agent_id
+                else:
+                    mem_project = msg_row.get("project") or project
+                    mem_agent = msg_row.get("agent_id") or agent_id
+                memory_warning = _memory_capture(
+                    "assistant", mem_project, mem_agent, msg_row["id"], text_body, memory_workspace
+                )
         out: Dict[str, Any] = {
             "ok": True,
             "deduped": prior is not None,
@@ -5489,6 +5588,8 @@ class HubCore:
         footer = format_steering_footer(messages, agent_cur, capsule_text)
         if footer:
             out["steering_footer"] = footer
+        if memory_warning:
+            print(f"subdots: {memory_warning}", file=sys.stderr, flush=True)
         return out
 
     def agent_ack(self, params: Dict[str, Any], bound_agent_id: Optional[str] = None) -> Dict[str, Any]:
@@ -7437,6 +7538,7 @@ class HubCore:
         wake_reason = "NEW_STEERING_TO_INACTIVE_AGENT"
         wake_agent_row: Optional[Dict[str, Any]] = None
         idle_owners: List[str] = []
+        memory_workspace = ""
 
         with self.ledger.tx() as conn:
             agent_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
@@ -7445,6 +7547,8 @@ class HubCore:
             project = validate_token(
                 "project", params.get("project") or (agent_row["project"] if agent_row else "default")
             )
+            memory_contract = self._get_contract_locked(conn, agent_id)
+            memory_workspace = str((memory_contract or {}).get("workspace_root") or "")
             if re_id is not None:
                 ref_msg = conn.execute(
                     "SELECT id, direction, delivery_state FROM messages WHERE id = ? AND agent_id = ?",
@@ -7668,7 +7772,12 @@ class HubCore:
             elif assign_notice and self.wake_cmd:
                 self._spawn_cmd_hook(self.wake_cmd, self._assign_hook_values(msg_row, dot, now_ts), "wake_triggered", agent_id)
 
-        return {
+        memory_warning: Optional[str] = None
+        if not deduped and kind in MEMORY_USER_KINDS and not _memory_managed_request(request_id):
+            memory_warning = _memory_capture(
+                "user", msg_row["project"], msg_row["agent_id"], msg_row["id"], msg_row["text"], memory_workspace
+            )
+        out: Dict[str, Any] = {
             "ok": True,
             "deduped": deduped,
             "message": self._format_msg_row(msg_row),
@@ -7680,6 +7789,9 @@ class HubCore:
             # The dot's account read Codex/Work usage used up, with no credits, at the last check.
             "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
         }
+        if memory_warning:
+            print(f"subdots: {memory_warning}", file=sys.stderr, flush=True)
+        return out
 
     def local_await_reply(self, params: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = validate_token("agent_id", params.get("agent_id"))

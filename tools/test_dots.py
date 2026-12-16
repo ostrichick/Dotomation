@@ -27,6 +27,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 sys.dont_write_bytecode = True  # leave no __pycache__ next to the tool
+
+def setUpModule():
+    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off"})
+    isolation.start()
+    unittest.addModuleCleanup(isolation.stop)
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -44,7 +50,8 @@ FIRST = ("--role", "구현", "--model", "requested gpt-6.3-astra persistent; run
 
 
 def run(args, base, stdin=None, timeout=20, env=None):
-    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1")
+    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1",
+                  OMATION_MEMORY_WRITER="off")
     if env:
         merged.update(env)
     return subprocess.run([sys.executable, SCRIPT] + list(args), input=stdin, env=merged,
@@ -56,7 +63,8 @@ def spawn(args, base, body=None, env=None):
     then forgotten: since Python 3.12 `communicate` flushes stdin, so a closed pipe left on the object
     makes it raise ValueError instead of returning the output. Every stdin-writing case goes through
     here so there is one place that knows this."""
-    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1")
+    merged = dict(os.environ, DOTS_OPS_BASE=base, PYTHONDONTWRITEBYTECODE="1",
+                  OMATION_MEMORY_WRITER="off")
     if env:
         merged.update(env)
     p = subprocess.Popen([sys.executable, SCRIPT] + list(args), env=merged, stdin=subprocess.PIPE,
@@ -5002,6 +5010,179 @@ __SCRIPT__
 console.log("END " + JSON.stringify({ calls, box: S.box, articles: S.articles }));
 })();
 '''
+
+
+class MemoryCaptureTests(Base):
+    """mneMopi capture of real mail turns, isolated from monitoring/tool traffic and strict schemas."""
+
+    def setUp(self):
+        super().setUp()
+        self._memory_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._memory_tmp.cleanup)
+        self.memory_dir = self._memory_tmp.name
+        self.capture_path = os.path.join(self.memory_dir, "captured.jsonl")
+        self.writer = os.path.join(self.memory_dir, "fake-writer")
+        script = (
+            "#!%s\n" % sys.executable
+            + "import json, os, sys\n"
+            + "raw = sys.stdin.buffer.read().decode('utf-8')\n"
+            + "obj = json.loads(raw)\n"
+            + "if os.environ.get('DOTS_TEST_WRITER_EXIT'):\n"
+            + "    sys.exit(int(os.environ['DOTS_TEST_WRITER_EXIT']))\n"
+            + "print('writer stdout must be hidden')\n"
+            + "print('writer stderr must be hidden', file=sys.stderr)\n"
+            + "with open(%r, 'a', encoding='utf-8') as fh:\n" % self.capture_path
+            + "    print(json.dumps(obj, ensure_ascii=False), file=fh)\n"
+        )
+        with open(self.writer, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(self.writer, 0o755)
+
+    def memory_env(self, **extra):
+        env = {"OMATION_MEMORY_WRITER": self.writer, "OMATION_MEMORY_AGENT_DIR": self.memory_dir,
+               "OMATION_MEMORY_CWD": self.memory_dir}
+        env.update(extra)
+        return env
+
+    def captured(self):
+        return lines(self.capture_path)
+
+    def test_send_and_reply_capture_roles_once_and_wait_tick_are_silent(self):
+        res = run(["send", "proj", "agent-1", "task", "T1", "--ref", "src/app.py:1"], self.base,
+                  stdin="Fix the bug\nkeep tests green", env=self.memory_env())
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
+        mid = res.stdout.splitlines()[0]
+        self.assertRegex(mid, ID_RE)
+        recs = self.captured()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0], {
+            "bot": "dots",
+            "id": f"proj:agent-1:{mid}",
+            "user": "Fix the bug\nkeep tests green",
+            "cwd": os.path.abspath(os.getcwd()),
+            "session": "proj:agent-1",
+        })
+        self.assertNotIn("assistant", recs[0])
+
+        reply = run(["reply", "proj", "agent-1", "answer", "T1", "--re", mid], self.base,
+                    stdin="Done.\nTests pass.", env=self.memory_env())
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stderr, "")
+        rid = reply.stdout.splitlines()[0]
+        self.assertRegex(rid, ID_RE)
+        recs = self.captured()
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[1], {
+            "bot": "dots",
+            "id": f"proj:agent-1:{rid}",
+            "assistant": "Done.\nTests pass.",
+            "cwd": os.path.abspath(os.getcwd()),
+            "session": "proj:agent-1",
+        })
+        self.assertNotEqual(recs[1]["id"], recs[0]["id"])
+
+        wait = run(["wait", "DOT-A", "agent-1", "--timeout", "5"], self.base, env=self.memory_env())
+        self.assertEqual(wait.returncode, 0, wait.stderr)
+        self.assertIn(mid, wait.stdout)
+        tick = run(["tick", "DOT-A", "agent-1", "start"] + list(TICK) + list(FIRST), self.base,
+                   env=self.memory_env())
+        self.assertEqual(tick.returncode, 0, tick.stderr)
+        self.assertEqual(tick.stderr, "")
+        self.assertEqual(len(self.captured()), 2)
+        self.assertEqual(set(lines(os.path.join(self.base, "proj", "mail", "agent-1", "in.jsonl"))[-1]),
+                         MAIL_KEYS)
+        self.assertEqual(set(lines(os.path.join(self.base, "proj", "mail", "agent-1", "out.jsonl"))[-1]),
+                         MAIL_KEYS)
+        live = lines(os.path.join(self.base, "live", "DOT-A", "agent-1.jsonl"))
+        self.assertTrue(live)
+        for row in live:
+            self.assertEqual(set(row), LIVE_KEYS)
+
+    def test_ack_protocol_reply_is_not_captured(self):
+        res = run(["send", "proj", "agent-1", "task", "T1"], self.base, stdin="prompt",
+                  env=self.memory_env())
+        self.assertEqual(res.returncode, 0, res.stderr)
+        mid = res.stdout.splitlines()[0]
+        self.assertEqual(len(self.captured()), 1)
+        ack = run(["reply", "proj", "agent-1", "ack", "T1", "--re", mid], self.base, stdin="gates copied",
+                  env=self.memory_env())
+        self.assertEqual(ack.returncode, 0, ack.stderr)
+        self.assertEqual(len(self.captured()), 1)
+        self.assertNotIn("gates copied", read(self.capture_path))
+
+    def test_writer_failure_is_nonfatal_stderr_only_and_keeps_mail(self):
+        res = run(["send", "proj", "agent-1", "task", "T1"], self.base, stdin="fix it",
+                  env=self.memory_env(DOTS_TEST_WRITER_EXIT="7"))
+        self.assertEqual(res.returncode, 0)
+        mid = res.stdout.splitlines()[0]
+        self.assertRegex(mid, ID_RE)
+        self.assertIn("dots: memory writer failed (exit 7)", res.stderr)
+        self.assertNotIn("writer stderr must be hidden", res.stderr)
+        self.assertNotIn("fix it", res.stderr)
+        self.assertEqual(self.captured(), [])
+        inbox = lines(os.path.join(self.base, "proj", "mail", "agent-1", "in.jsonl"))
+        self.assertEqual(len(inbox), 1)
+        self.assertEqual(set(inbox[0]), MAIL_KEYS)
+        self.assertEqual(inbox[0]["text"], "fix it")
+        reply = run(["reply", "proj", "agent-1", "note", "T1", "--re", mid], self.base, stdin="reply intact",
+                    env=self.memory_env())
+        self.assertEqual(reply.returncode, 0, reply.stderr)
+        self.assertEqual(reply.stderr, "")
+        self.assertEqual(len(self.captured()), 1)
+        self.assertEqual(self.captured()[0]["assistant"], "reply intact")
+
+    def test_writer_off_absent_and_default_path_resolution(self):
+        off = run(["send", "proj", "agent-1", "task", "T1"], self.base, stdin="hello",
+                  env={"OMATION_MEMORY_WRITER": "off"})
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(off.stderr, "")
+        self.assertEqual(self.captured(), [])
+
+        home = os.path.join(self.memory_dir, "home")
+        empty_home = os.path.join(self.memory_dir, "empty-home")
+        os.makedirs(os.path.join(home, ".local", "bin"), exist_ok=True)
+        os.makedirs(empty_home, exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k != "OMATION_MEMORY_WRITER"}
+        env.update({"DOTS_OPS_BASE": self.base, "PYTHONDONTWRITEBYTECODE": "1", "HOME": empty_home})
+        absent = subprocess.run([sys.executable, SCRIPT, "send", "proj", "agent-1", "note", "T-off"],
+                                input="no writer", env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(absent.returncode, 0, absent.stderr)
+        self.assertEqual(absent.stderr, "")
+        self.assertEqual(self.captured(), [])
+
+        installed = os.path.join(home, ".local", "bin", "omation-memory")
+        shutil.copy(self.writer, installed)
+        os.chmod(installed, 0o755)
+        env["HOME"] = home
+        defaulted = subprocess.run([sys.executable, SCRIPT, "send", "proj", "agent-1", "note", "T-default"],
+                                   input="via default", env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(defaulted.returncode, 0, defaulted.stderr)
+        self.assertEqual(defaulted.stderr, "")
+        recs = self.captured()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["user"], "via default")
+
+    def test_session_scopes_ids_and_capture_helper_redacts(self):
+        self.make_project("other", "other-main")
+        one = run(["send", "proj", "agent-1", "task", "T1"], self.base, stdin="first",
+                  env=self.memory_env())
+        two = run(["send", "other", "agent-1", "task", "T1"], self.base, stdin="second",
+                  env=self.memory_env())
+        self.assertEqual(one.returncode, 0, one.stderr)
+        self.assertEqual(two.returncode, 0, two.stderr)
+        recs = self.captured()
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["session"], "proj:agent-1")
+        self.assertEqual(recs[1]["session"], "other:agent-1")
+        self.assertTrue(recs[0]["id"].startswith("proj:agent-1:"))
+        self.assertTrue(recs[1]["id"].startswith("other:agent-1:"))
+        with mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": self.writer}):
+            warn = d.memory_capture("user", "proj", "agent-1", "m-20260101T000000Z-0000",
+                                    "token sk-" + "a" * 24)
+        self.assertIsNone(warn)
+        last = self.captured()[-1]
+        self.assertNotIn("sk-" + "a" * 24, last["user"])
 
 
 if __name__ == "__main__":

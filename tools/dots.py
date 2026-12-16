@@ -2569,6 +2569,73 @@ def new_id():
 def stdin_body(name="message text"):
     return block(name, sys.stdin.read())
 
+# ---------------------------------------------------------------- mneMopi conversation capture
+
+MEMORY_BOT = "dots"
+MEMORY_WRITER_ENV = "OMATION_MEMORY_WRITER"
+MEMORY_WRITER_DEFAULT = "~/.local/bin/omation-memory"
+MEMORY_WRITER_TIMEOUT_S = 10.0
+# Direct-mail kinds that are bot conversation. Agent ack lines are handoff protocol, not conversation text.
+MEMORY_REPLY_KINDS = ("answer", "question", "result", "block", "note")
+
+
+def memory_writer_path():
+    """(path, warning) for the trusted local mneMopi writer; None path with None warning means absent/disabled."""
+    raw = os.environ.get(MEMORY_WRITER_ENV)
+    if raw is not None:
+        if raw == "off":
+            return None, None
+        if not os.path.isabs(raw):
+            return None, f"memory writer skipped: {MEMORY_WRITER_ENV} must be an absolute path"
+        path = raw
+    else:
+        path = os.path.expanduser(MEMORY_WRITER_DEFAULT)
+    try:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path, None
+    except (OSError, ValueError):
+        pass
+    if raw is not None:
+        return None, "memory writer skipped: not an executable file"
+    return None, None
+
+
+def memory_capture(role, project, agent, mid, body, cwd=None):
+    """Best-effort capture of one mail-type role event. Returns a concise nonsecret warning, or None."""
+    try:
+        writer, warning = memory_writer_path()
+        if warning or not writer:
+            return warning
+        text = _redact_text(body)
+        if not text.strip():
+            return None
+        session = f"{project}:{agent}"
+        payload = {
+            "bot": MEMORY_BOT,
+            "id": f"{session}:{mid}",
+            role: text,
+            "cwd": os.path.abspath(cwd or os.getcwd()),
+            "session": session,
+        }
+        data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        proc = subprocess.run(
+            [writer],
+            input=data,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=MEMORY_WRITER_TIMEOUT_S,
+            shell=False,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return f"memory writer failed (exit {proc.returncode})"
+        return None
+    except subprocess.TimeoutExpired:
+        return "memory writer timed out"
+    except Exception as exc:
+        return f"memory writer failed ({exc.__class__.__name__})"
+
+
 def refs_of(values):
     refs = []
     for r in values:
@@ -2612,6 +2679,9 @@ def send(a):
     print(msg["id"], flush=True)
     if new_project:
         print(f"PROJECT {project} (new mail folder)", flush=True)
+    memory_warn = memory_capture("user", project, agent, msg["id"], body)
+    if memory_warn:
+        print(f"dots: {memory_warn}", file=sys.stderr, flush=True)
     cfg = config()
     prune_markers(agent)
     live = listen_state(agent)
@@ -2789,6 +2859,10 @@ def reply(a):
     print(msg["id"], flush=True)
     if new_box:
         print(f"MAILBOX {project}/{agent} (new folder)", flush=True)
+    if a.kind in MEMORY_REPLY_KINDS:
+        memory_warn = memory_capture("assistant", project, agent, msg["id"], body)
+        if memory_warn:
+            print(f"dots: {memory_warn}", file=sys.stderr, flush=True)
     notice_dot = dot or (token("DOT", a.dot) if a.dot else dot_for(agent))
     if notice_dot:
         astra_profile_notices(notice_dot, agent)

@@ -35,6 +35,13 @@ import dots as d
 import dots_monitor as dm
 import subdots as sd
 
+
+def setUpModule():
+    isolation = mock.patch.dict(os.environ, {"OMATION_MEMORY_WRITER": "off"})
+    isolation.start()
+    unittest.addModuleCleanup(isolation.stop)
+
+
 # `hub start` waits up to sd.HUB_START_TIMEOUT_S for a live hub; the subprocess limit must outlast that.
 HUB_START_CLI_TIMEOUT = sd.HUB_START_TIMEOUT_S + 30.0
 
@@ -45,6 +52,7 @@ def cli_run(args, state_dir, stdin_text=None, timeout=20.0, env_extra=None, cwd=
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # A hub's usage check runs `dots.py dot-usage` by default; no test may reach a real Aside browser.
     env["DOTS_ASIDE"] = ""
+    env["OMATION_MEMORY_WRITER"] = "off"
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
@@ -102,11 +110,12 @@ class HubTestBase(unittest.TestCase):
                     p.wait(timeout=2.0)
         self._tmp.cleanup()
 
-    def start_hub(self, extra_args=()):
+    def start_hub(self, extra_args=(), env_extra=None):
         res = cli_run(
             ["hub", "start", "--state-dir", self.state_dir, "--json"] + list(extra_args),
             self.state_dir,
             timeout=HUB_START_CLI_TIMEOUT,
+            env_extra=env_extra,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         return json.loads(res.stdout)
@@ -6808,6 +6817,207 @@ class TestDotUsageStaysWhileWorkWaits(unittest.TestCase):
         self.core.local_send({"agent_id": "probe-3", "kind": "task", "task": "T3", "text": "x", "dot": "DOT-A"})
         self.tick(61.0)
         self.assertEqual((len(self.reads()), len(self.limit_events())), (reads + 1, 2))
+
+
+class MemoryWriterResolutionTests(unittest.TestCase):
+    def test_installed_default_path_off_and_invalid_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            bindir = os.path.join(home, ".local", "bin")
+            os.makedirs(bindir)
+            installed = os.path.join(bindir, "omation-memory")
+            with open(installed, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(installed, 0o755)
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                os.environ.pop("OMATION_MEMORY_WRITER", None)
+                self.assertEqual(sd._memory_writer_path(), (installed, None))
+                os.environ["OMATION_MEMORY_WRITER"] = "off"
+                self.assertEqual(sd._memory_writer_path(), (None, None))
+                os.environ["OMATION_MEMORY_WRITER"] = "relative/writer"
+                path, warning = sd._memory_writer_path()
+                self.assertIsNone(path)
+                self.assertIn("OMATION_MEMORY_WRITER", warning or "")
+            empty_home = os.path.join(tmp, "empty-home")
+            os.makedirs(empty_home)
+            with mock.patch.dict(os.environ, {"HOME": empty_home}):
+                os.environ.pop("OMATION_MEMORY_WRITER", None)
+                self.assertEqual(sd._memory_writer_path(), (None, None))
+
+
+class MneMopiMemoryCaptureTests(HubTestBase):
+    """Real sub-dots send/reply turns are saved to mneMopi; chatter, replays and hub traffic are not."""
+
+    def setUp(self):
+        super().setUp()
+        self.memory_dir = os.path.join(self._tmp.name, "memory-capture")
+        os.makedirs(self.memory_dir, exist_ok=True)
+        self.capture_path = os.path.join(self.memory_dir, "captured.jsonl")
+        self.writer = os.path.join(self.memory_dir, "fake-writer")
+        script = (
+            "#!%s\n" % sys.executable
+            + "import json, os, sys\n"
+            + "raw = sys.stdin.buffer.read().decode('utf-8')\n"
+            + "obj = json.loads(raw)\n"
+            + "if os.environ.get('SUBDOTS_TEST_WRITER_FAIL') == '1':\n"
+            + "    print('writer failure noise')\n"
+            + "    print('writer failure noise', file=sys.stderr)\n"
+            + "    sys.exit(7)\n"
+            + "print('writer stdout must be hidden')\n"
+            + "print('writer stderr must be hidden', file=sys.stderr)\n"
+            + "with open(%r, 'a', encoding='utf-8') as fh:\n" % self.capture_path
+            + "    print(json.dumps(obj, ensure_ascii=False), file=fh)\n"
+        )
+        with open(self.writer, "w", encoding="utf-8") as fh:
+            fh.write(script)
+        os.chmod(self.writer, 0o755)
+        self.workspace = os.path.join(self._tmp.name, "project-workspace")
+        os.makedirs(self.workspace, exist_ok=True)
+
+    def start_memory_hub(self, env_extra=None):
+        env = {"OMATION_MEMORY_WRITER": self.writer, "OMATION_MEMORY_AGENT_DIR": self.memory_dir,
+               "OMATION_MEMORY_CWD": self.memory_dir}
+        if env_extra:
+            env.update(env_extra)
+        return self.start_hub(env_extra=env)
+
+    def captured(self):
+        if not os.path.exists(self.capture_path):
+            return []
+        return [json.loads(line) for line in pathlib.Path(self.capture_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()]
+
+    def send(self, text="Please fix the bug", kind="task", task="T1", extra=()):
+        args = ["send", "worker-1", kind, task, "--project", "proj", "--text", text,
+                "--state-dir", self.state_dir, "--json"] + list(extra)
+        res = cli_run(args, self.state_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res, json.loads(res.stdout)
+
+    def reply(self, kind="answer", text="Done fixing.", re_id=None, task="T1", extra=()):
+        args = ["agent", "reply", "worker-1", kind, task]
+        if re_id:
+            args += ["--re", re_id]
+        args += ["--text", text, "--state-dir", self.state_dir, "--json"] + list(extra)
+        res = cli_run(args, self.state_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res, json.loads(res.stdout)
+
+    def test_send_and_reply_capture_roles_and_ignore_step_ack_control_chatter(self):
+        self.start_memory_hub()
+        self.register_agent()
+        contract = cli_run(["contract", "set", "worker-1", "--workspace", self.workspace,
+                            "--state-dir", self.state_dir], self.state_dir)
+        self.assertEqual(contract.returncode, 0, contract.stderr)
+        sent_res, sent = self.send(text="Please fix the bug")
+        self.assertEqual(sent_res.stderr, "")
+        mid = sent["message"]["id"]
+        reply_res, reply = self.reply(kind="answer", text="Done fixing.", re_id=mid)
+        self.assertEqual(reply_res.stderr, "")
+        rid = reply["reply"]["id"]
+        recs = self.captured()
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0], {
+            "bot": "dots",
+            "id": f"proj:worker-1:{mid}",
+            "user": "Please fix the bug",
+            "cwd": os.path.realpath(self.workspace),
+            "session": "proj:worker-1",
+        })
+        self.assertEqual(recs[1], {
+            "bot": "dots",
+            "id": f"proj:worker-1:{rid}",
+            "assistant": "Done fixing.",
+            "cwd": os.path.realpath(self.workspace),
+            "session": "proj:worker-1",
+        })
+
+        step = cli_run(["agent", "step", "worker-1", "step", "--task", "T1", "--note", "working",
+                        "--evidence", "tool log output", "--goal", "goal", "--doing", "doing", "--next", "next",
+                        "--state-dir", self.state_dir, "--json"], self.state_dir)
+        self.assertEqual(step.returncode, 0, step.stderr)
+        ack_res, ack = self.reply(kind="ack", text="gates copied", re_id=mid)
+        self.assertEqual(ack_res.returncode, 0)
+        self.assertEqual(ack["reply"]["kind"], "ack")
+        pause = cli_run(["pause", "worker-1", "--text", "pause chatter", "--state-dir", self.state_dir],
+                        self.state_dir)
+        self.assertEqual(pause.returncode, 0, pause.stderr)
+        self.assertEqual(len(self.captured()), 2)
+        dump = pathlib.Path(self.capture_path).read_text(encoding="utf-8")
+        for noise in ("working", "tool log output", "gates copied", "pause chatter"):
+            self.assertNotIn(noise, dump)
+
+    def test_replay_and_bothub_managed_dispatches_are_not_duplicated(self):
+        self.start_memory_hub()
+        self.register_agent()
+        sent_res, sent = self.send(text="first prompt", extra=("--request-id", "rq-1"))
+        mid = sent["message"]["id"]
+        replay_res, replay = self.send(text="first prompt", extra=("--request-id", "rq-1"))
+        self.assertEqual(replay_res.stderr, "")
+        self.assertTrue(replay["deduped"])
+        self.assertEqual(len(self.captured()), 1)
+        self.assertEqual(self.captured()[0]["id"], f"proj:worker-1:{mid}")
+
+        reply_res, reply = self.reply(kind="result", text="final answer", re_id=mid, extra=("--no-wait",))
+        rid = reply["reply"]["id"]
+        self.assertEqual(reply_res.stderr, "")
+        self.assertEqual(len(self.captured()), 2)
+        resend_res, resend = self.reply(kind="result", text="final answer", re_id=mid, extra=("--no-wait",))
+        self.assertTrue(resend["deduped"])
+        self.assertEqual(resend_res.stderr, "")
+        self.assertEqual(len(self.captured()), 2)
+        self.assertEqual(self.captured()[1]["id"], f"proj:worker-1:{rid}")
+
+        corr_res, corr = self.reply(kind="result", text="final answer corrected", re_id=mid,
+                                    extra=("--no-wait",))
+        cid = corr["reply"]["id"]
+        self.assertEqual(corr_res.stderr, "")
+        self.assertEqual(len(self.captured()), 3)
+        self.assertEqual(self.captured()[2]["id"], f"proj:worker-1:{cid}")
+        self.assertEqual(self.captured()[2]["assistant"], "final answer corrected")
+        self.assertNotEqual(cid, rid)
+
+        managed_key = "bothub-12345678-1234-5678-9abc-1234567890ab"
+        mres, managed = self.send(text="managed prompt", task="T-HUB", extra=("--request-id", managed_key))
+        m_mid = managed["message"]["id"]
+        self.assertEqual((mres.returncode, len(self.captured())), (0, 3))
+        self.assertNotIn("_memory_warning", json.loads(mres.stdout))
+        mreply_res, mreply = self.reply(kind="result", task="T-HUB", text="managed reply", re_id=m_mid,
+                                        extra=("--no-wait",))
+        self.assertEqual((mreply_res.returncode, len(self.captured())), (0, 3))
+        self.assertNotIn("_memory_warning", json.loads(mreply_res.stdout))
+        self.assertEqual(mreply["reply"]["text"], "managed reply")
+
+    def test_writer_failure_keeps_messages_and_reports_stderr_only(self):
+        self.start_memory_hub(env_extra={"SUBDOTS_TEST_WRITER_FAIL": "1"})
+        self.register_agent()
+        sent_res, sent = self.send(text="prompt still stored")
+        self.assertEqual(sent_res.returncode, 0)
+        log = pathlib.Path(self.state_dir, "hub.log")
+        self.assertEqual(sent_res.stderr, "")
+        self.assertEqual(log.read_text().count("subdots: memory writer failed (exit 7)"), 1)
+        self.assertNotIn("writer failure noise", sent_res.stderr)
+        self.assertNotIn("_memory_warning", json.loads(sent_res.stdout))
+        mid = sent["message"]["id"]
+        reply_res, reply = self.reply(kind="answer", text="reply still stored", re_id=mid)
+        self.assertEqual(reply_res.returncode, 0)
+        self.assertEqual(reply_res.stderr, "")
+        self.assertEqual(log.read_text().count("subdots: memory writer failed (exit 7)"), 2)
+        self.assertNotIn("writer failure noise", log.read_text())
+        self.assertNotIn("writer failure noise", reply_res.stderr)
+        self.assertNotIn("_memory_warning", json.loads(reply_res.stdout))
+        self.assertEqual(reply["reply"]["text"], "reply still stored")
+        self.assertEqual(self.captured(), [])
+
+    def test_writer_off_disables_capture(self):
+        self.start_memory_hub(env_extra={"OMATION_MEMORY_WRITER": "off"})
+        self.register_agent()
+        sent_res, sent = self.send(text="no memory please")
+        self.assertEqual(sent_res.stderr, "")
+        reply_res, reply = self.reply(kind="answer", text="ok", re_id=sent["message"]["id"])
+        self.assertEqual(reply_res.stderr, "")
+        self.assertEqual(reply["reply"]["text"], "ok")
+        self.assertEqual(self.captured(), [])
 
 
 if __name__ == "__main__":
