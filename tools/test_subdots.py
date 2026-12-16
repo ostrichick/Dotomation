@@ -5829,6 +5829,31 @@ class TestMainWorkIsAssignedWithoutApproval(unittest.TestCase):
     def delivery_state(self, msg_id):
         return self.core.ledger._conn.execute("SELECT delivery_state FROM messages WHERE id = ?", (msg_id,)).fetchone()[0]
 
+    def test_batch_without_dot_inherits_single_send_scope_and_delivers_once_on_retry(self) -> None:
+        single = self.core.local_send({
+            "agent_id": "w", "project": "proj", "dot": "DOT-A", "task": "single", "text": "Build the app",
+        })["message"]
+        batch = {
+            "batch_id": "check-build", "project": "proj",
+            "items": [{"agent_id": "w", "task": "batch", "text": "Check the build log"}],
+        }
+        queued = self.core.local_dispatch(batch)["items"][0]
+        with self.assertRaises(sd.HubError) as wrong_dot:
+            self.register("w", dot="DOT-B")
+        self.assertEqual(wrong_dot.exception.code, "BATCH_SCOPE")
+        self.assertEqual(queued["dot"], "DOT-A")
+
+        retry = self.core.local_dispatch(batch)
+        self.assertTrue(retry["deduped"])
+        self.assertEqual(retry["items"][0]["id"], queued["id"])
+        reg = self.register("w", dot="DOT-A")
+        delivered = reg["messages"] + self.poll("w", reg)
+        self.assertCountEqual(
+            [(m["id"], m["task"], m["dot"]) for m in delivered],
+            [(single["id"], "single", "DOT-A"), (queued["id"], "batch", "DOT-A")],
+        )
+        self.assertEqual(self.poll("w", reg, ack_ids=[single["id"], queued["id"]]), [])
+
     def test_single_item_to_an_unheld_agent_is_assigned_and_answered_once(self):
         sent = self.send("probe-1", "M2-PROBE", request_id="req-probe-1")
         mid = sent["message"]["id"]
