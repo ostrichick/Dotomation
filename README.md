@@ -17,6 +17,8 @@ Dotomation은 사용자의 목적에 따라 **두 가지 운영 모드** 중 하
 
 ---
 
+`sub-dots`에서 [여러 워커에게 한 번에 배정하기](modes/sub-dots/README.md#여러-워커에게-한-번에-배정하기)를 참고하세요. `dispatch`로 최대 6명에게 작업을 보내고 `batch-status`로 같은 묶음의 결과와 질문을 확인할 수 있어요.
+
 ## Astra v2 서브에이전트 강제 하네스 (`omp-superkit@93982d9f`)
 
 문서(`profiles/astra/*.md`)만 수동으로 복붙하던 방식과 달리, v1.3부터는 [`tools/dots.py`](tools/dots.py)와 [`tools/subdots.py`](tools/subdots.py)가 동일한 컴파일 프로필(`astra_profile_bundle`, `role=worker|reviewer|coordinator`)을 내장해 자동으로 주입·검증한다:
@@ -99,7 +101,7 @@ python3 tools/subdots.py install-host-hooks --target antigravity --mode dots-onl
 
 ## 프로젝트 이름과 관련 저장소
 
-**닷동화**와 **닷쫀쿠**는 Dotomation의 한국어 이름입니다. 저장소와 명령·설정에서 사용하는 프로젝트 이름은 `dotomation`입니다.
+**닷동화**와 **닷쫀쿠**는 Dotomation의 한국어 이름입니다. GitHub 저장소 이름은 [Dotomation](https://github.com/remorser58/Dotomation)입니다. 기존 명령과 설정에서는 `dotomation`을 그대로 사용합니다.
 
 - [Duetomation · Duet2api(듓동화)](https://github.com/remorser58/Duetomation): Claude Duet 연결 프로젝트입니다.
 - [Musemation · Muse2api(뮺동화)](https://github.com/remorser58/Musemation): Meta Muse 연결 프로젝트입니다.

@@ -123,6 +123,12 @@ MSG_ID_RE = re.compile(r"^m-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}$")
 PLACEHOLDER_RE = re.compile(r"\{(project|agent|id|dot|age|task|state|why|hub_url)\}")
 
 MAX_CONTROL_LINE_BYTES = 1024 * 1024
+MAX_BATCH_ITEMS = 6
+MAX_BATCH_BYTES = MAX_CONTROL_LINE_BYTES // 4
+BATCH_PREVIEW_CHARS = 2000
+BATCH_PAGE_CHARS = 65536
+BATCH_KINDS = ("task", "review", "question")
+BATCH_FIELDS = {"agent_id", "task", "text", "dot", "kind", "refs", "read_only", "require_readback"}
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_TOOL_FILE_BYTES = 512 * 1024
 MAX_TOOL_OUTPUT_BYTES = 64 * 1024
@@ -2153,6 +2159,14 @@ CREATE INDEX IF NOT EXISTS idx_messages_dir_state_agent
 CREATE INDEX IF NOT EXISTS idx_messages_agent_dir_re
     ON messages(agent_id, direction, re_id);
 
+CREATE TABLE IF NOT EXISTS batch_items (
+    batch_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    message_id TEXT NOT NULL UNIQUE REFERENCES messages(id),
+    payload_hash TEXT NOT NULL,
+    PRIMARY KEY(batch_id, position)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -2676,6 +2690,45 @@ class WakeHub:
             self.events_cond.notify_all()
 
 
+def _dispatch_items(params: Dict[str, Any]) -> Tuple[str, str, List[Dict[str, Any]]]:
+    if params.keys() - {"batch_id", "project", "items"}:
+        raise HubError("INVALID_INPUT", "dispatch accepts only batch_id, project and items")
+    batch_id = validate_token("batch_id", params.get("batch_id"))
+    project = validate_token("project", params.get("project"))
+    if project in _RESERVED_OPS_NAMES:
+        raise HubError("INVALID_INPUT", f"project {project!r} is reserved for dotomation ops dirs")
+    items = params.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_ITEMS:
+        raise HubError("INVALID_INPUT", f"items must contain 1 to {MAX_BATCH_ITEMS} assignments")
+    if len(json.dumps(params)) > MAX_BATCH_BYTES:
+        raise HubError("INVALID_INPUT", f"dispatch exceeds {MAX_BATCH_BYTES} ASCII JSON bytes")
+    seen: Set[str] = set()
+    work: List[Dict[str, Any]] = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict) or item.keys() - BATCH_FIELDS:
+            raise HubError("INVALID_INPUT", f"items[{i}] must be an assignment with supported fields")
+        agent_id = validate_token(f"items[{i}].agent_id", item.get("agent_id"))
+        if agent_id in seen:
+            raise HubError("INVALID_INPUT", "use a different agent_id for each assignment")
+        seen.add(agent_id)
+        kind = item.get("kind", "task")
+        if kind not in BATCH_KINDS:
+            raise HubError("INVALID_INPUT", f"items[{i}].kind must be task, review or question")
+        for flag in ("read_only", "require_readback"):
+            if flag in item and not isinstance(item[flag], bool):
+                raise HubError("INVALID_INPUT", f"items[{i}].{flag} must be boolean")
+        if "dot" in item:
+            validate_token(f"items[{i}].dot", item["dot"])
+        if "refs" in item and not isinstance(item["refs"], list):
+            raise HubError("INVALID_INPUT", f"items[{i}].refs must be an array")
+        validate_body(f"items[{i}].text", item.get("text"))
+        validate_str_list(f"items[{i}].refs", item.get("refs"), max_items=32, item_limit=MAX_TEXT_LEN)
+        task = validate_one_line(f"items[{i}].task", item.get("task"))
+        work.append({"refs": [], "read_only": False, "require_readback": False,
+                     **item, "task": task, "kind": kind, "project": project})
+    return batch_id, project, work
+
+
 class HubCore:
     def __init__(
         self,
@@ -3001,6 +3054,37 @@ class HubCore:
             for r in rows
             if r["agent_id"] not in busy and self._session_state(dict(r), now_ts) in ("listening", "live")
         ][:16]
+
+    @staticmethod
+    def _batch_dot_locked(
+        conn: sqlite3.Connection, agent_id: str, project: str, dot: str, *, admitting_batch: bool = False
+    ) -> str:
+        # Registration picks up the whole pending queue. Ordinary sends keep their legacy behaviour
+        # unless a batch participates, in which case every open assignment must fit one scope.
+        kinds = ",".join("?" for _ in MAIN_WORK_KINDS)
+        scopes = conn.execute(
+            "SELECT DISTINCT m.project, m.dot, b.message_id IS NOT NULL AS batched "
+            "FROM messages m LEFT JOIN batch_items b ON b.message_id = m.id "
+            f"WHERE m.agent_id = ? AND m.direction = 'to_agent' AND m.kind IN ({kinds}) "
+            "AND m.delivery_state IN ('queued','offered','acked','unacked_failed')",
+            (agent_id, *MAIN_WORK_KINDS),
+        ).fetchall()
+        if not admitting_batch and not any(row["batched"] for row in scopes):
+            return dot
+        for row in scopes:
+            if row["project"] != project or (dot and row["dot"] and row["dot"] != dot):
+                raise HubError("BATCH_SCOPE", f"{agent_id} has outstanding work for a different project or dot", status=409)
+            dot = dot or row["dot"]
+        return dot
+
+    def _needs_assignment_locked(self, conn: sqlite3.Connection, msg: Dict[str, Any], session: str) -> bool:
+        return (
+            msg["kind"] in MAIN_WORK_KINDS
+            and session in UNHELD_SESSIONS
+            and msg["delivery_state"] in ("queued", "offered")
+            and not self._claim_held(msg)
+            and not self._held_claims_locked(conn, msg["agent_id"])[0]
+        )
 
     def _unassigned_locked(self, conn: sqlite3.Connection, now_ts: float, limit: int = 64) -> List[Dict[str, Any]]:
         """Main-session work still queued or offered to an agent id no hub session holds and no session claimed,
@@ -4343,6 +4427,7 @@ class HubCore:
                     (agent_id,),
                 )
             self._release_claims_locked(conn, agent_id, released, now_ts)
+            self._batch_dot_locked(conn, agent_id, project, dot)
             self.ledger.emit_event_locked(
                 conn,
                 agent_id,
@@ -4574,6 +4659,7 @@ class HubCore:
                 conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, held_id))
                 self.ledger.emit_event_locked(conn, agent_id, "claim_moved", {"id": held_id, "epoch": epoch}, now_ts)
             self._release_claims_locked(conn, agent_id, released, now_ts)
+            self._batch_dot_locked(conn, agent_id, project, dot)
             if claim_id is not None:
                 conn.execute("UPDATE messages SET claimed_epoch = ? WHERE id = ?", (epoch, claim_id))
                 self.ledger.emit_event_locked(conn, agent_id, "message_claimed", {"id": claim_id, "epoch": epoch}, now_ts)
@@ -4692,7 +4778,7 @@ class HubCore:
             agent_row = dict(conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone())
             _, capsule_text = self._maybe_build_capsule_locked(conn, agent_row, contract, now_ts, force=False)
 
-        if recovered:
+        if recovered or ack_ids or failed:
             self.wake_hub.wake_events()
         self._notify_unacked_failures(agent_id, failed, dot=agent_row.get("dot") or "")
         out: Dict[str, Any] = {"ok": True, "agent": self._format_agent_row(agent_row), "messages": messages}
@@ -4783,7 +4869,7 @@ class HubCore:
             )
 
         self._notify_unacked_failures(agent_id, failed, dot=agent_dot)
-        if recovered:
+        if recovered or ack_ids or failed:
             self.wake_hub.wake_events()
 
         deadline = time.monotonic() + hold_s
@@ -7508,6 +7594,14 @@ class HubCore:
         }
 
     def local_send(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        with self.ledger.tx() as conn:
+            _, finish = self._enqueue_locked(conn, params)
+        return finish()
+
+    def _enqueue_locked(
+        self, conn: sqlite3.Connection, params: Dict[str, Any], *, reserved: Sequence[str] = ()
+    ) -> Tuple[str, Callable[[], Dict[str, Any]]]:
+        """Queue inside the caller's transaction. Wake, mirror and record only after commit."""
         agent_id = validate_token("agent_id", params.get("agent_id"))
         kind = params.get("kind") or "task"
         if kind not in TO_AGENT_KINDS:
@@ -7540,258 +7634,399 @@ class HubCore:
         idle_owners: List[str] = []
         memory_workspace = ""
 
-        with self.ledger.tx() as conn:
-            agent_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
-            if agent_row is not None:
-                wake_agent_row = dict(agent_row)
-            project = validate_token(
-                "project", params.get("project") or (agent_row["project"] if agent_row else "default")
-            )
-            memory_contract = self._get_contract_locked(conn, agent_id)
-            memory_workspace = str((memory_contract or {}).get("workspace_root") or "")
-            if re_id is not None:
-                ref_msg = conn.execute(
-                    "SELECT id, direction, delivery_state FROM messages WHERE id = ? AND agent_id = ?",
-                    (re_id, agent_id),
-                ).fetchone()
-                if ref_msg is None:
-                    raise HubError("INVALID_RE", f"re_id {re_id!r} not found for agent {agent_id!r}", status=404)
-                if ref_msg["direction"] == "to_local" and ref_msg["delivery_state"] == "delivered":
-                    conn.execute("UPDATE messages SET delivery_state = 'read' WHERE id = ?", (re_id,))
+        agent_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        if agent_row is not None:
+            wake_agent_row = dict(agent_row)
+        project = validate_token(
+            "project", params.get("project") or (agent_row["project"] if agent_row else "default")
+        )
+        memory_contract = self._get_contract_locked(conn, agent_id)
+        memory_workspace = str((memory_contract or {}).get("workspace_root") or "")
+        if re_id is not None:
+            ref_msg = conn.execute(
+                "SELECT id, direction, delivery_state FROM messages WHERE id = ? AND agent_id = ?",
+                (re_id, agent_id),
+            ).fetchone()
+            if ref_msg is None:
+                raise HubError("INVALID_RE", f"re_id {re_id!r} not found for agent {agent_id!r}", status=404)
+            if ref_msg["direction"] == "to_local" and ref_msg["delivery_state"] == "delivered":
+                conn.execute("UPDATE messages SET delivery_state = 'read' WHERE id = ?", (re_id,))
 
-            dot = in_dot or (agent_row["dot"] if agent_row else "")
-            sig_parts: List[Any] = [agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback]
-            if in_dot:
-                sig_parts.append(in_dot)
-            if read_only:
-                sig_parts.append({"read_only": True})
-            payload_sig = hash_payload(sig_parts)
+        dot = in_dot or (agent_row["dot"] if agent_row else "")
+        sig_parts: List[Any] = [agent_id, project, task, kind, re_id, refs, text_body, interrupt, require_readback]
+        if in_dot:
+            sig_parts.append(in_dot)
+        if read_only:
+            sig_parts.append({"read_only": True})
+        payload_sig = hash_payload(sig_parts)
 
-            if request_id is not None:
-                prev = conn.execute("SELECT * FROM messages WHERE request_id = ?", (request_id,)).fetchone()
-                if prev is not None:
-                    if prev["payload_hash"] != payload_sig:
-                        raise HubError(
-                            "REQUEST_ID_CONFLICT",
-                            f"request_id {request_id!r} already used with a different payload",
-                            status=409,
-                        )
-                    msg_row = dict(prev)
-                    deduped = True
-
-            if not deduped:
-                mid = self._insert_message_locked(
-                    conn,
-                    request_id=request_id,
-                    payload_hash=payload_sig,
-                    direction="to_agent",
-                    agent_id=agent_id,
-                    project=project,
-                    task=task,
-                    kind=kind,
-                    priority=priority,
-                    interrupt=1 if interrupt else 0,
-                    re_id=re_id,
-                    text_body=text_body,
-                    refs_json=json.dumps(refs),
-                    delivery_state="queued",
-                    created_at=now_ts,
-                    created_at_iso=ts_iso,
-                    require_readback=1 if require_readback else 0,
-                    dot=dot,
-                    read_only=read_only,
-                )
-                if wake_agent_row is not None:
-                    ag = wake_agent_row
-                    rearm_ttl = float(ag["lease_ttl_s"])
-                    if kind == "pause":
-                        conn.execute(
-                            "UPDATE agents SET state = 'paused', updated_at = ? WHERE agent_id = ?",
-                            (now_ts, agent_id),
-                        )
-                    elif kind == "resume" and ag["state"] in ("paused", "spinning", "hibernating", "rollover_ready"):
-                        conn.execute(
-                            "UPDATE agents SET state = 'working', lease_expires_at = MAX(lease_expires_at, ?), "
-                            "stalled_since = NULL, notified_dead_at = NULL, hibernated_at = NULL, "
-                            "rollover_requested_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? WHERE agent_id = ?",
-                            (now_ts + rearm_ttl, now_ts, agent_id),
-                        )
-                        ag["wake_count"] = 0
-                        ag["last_wake_at"] = None
-                    elif kind == "release":
-                        conn.execute(
-                            "UPDATE agents SET state = 'completed', updated_at = ? WHERE agent_id = ?",
-                            (now_ts, agent_id),
-                        )
-                    elif ag["state"] == "paused" and kind == "cancel":
-                        conn.execute(
-                            "UPDATE agents SET lease_expires_at = MAX(lease_expires_at, ?), updated_at = ? WHERE agent_id = ?",
-                            (now_ts + rearm_ttl, now_ts, agent_id),
-                        )
-                    elif ag["state"] == "spinning" and kind in ("steer", "task", "answer", "review", "interrupt", "cancel"):
-                        # Human steering clears spinning lockout so agent can continue under new direction.
-                        conn.execute(
-                            "UPDATE agents SET state = 'working', lease_expires_at = MAX(lease_expires_at, ?), "
-                            "stalled_since = NULL, notified_dead_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? "
-                            "WHERE agent_id = ?",
-                            (now_ts + rearm_ttl, now_ts, agent_id),
-                        )
-                        ag["wake_count"] = 0
-                        ag["last_wake_at"] = None
-                    elif ag["state"] == "registered" and kind in (
-                        "task",
-                        "steer",
-                        "question",
-                        "review",
-                        "interrupt",
-                        "intervention",
-                    ):
-                        conn.execute(
-                            "UPDATE agents SET lease_expires_at = MAX(lease_expires_at, ?), "
-                            "stalled_since = NULL, notified_dead_at = NULL, updated_at = ? WHERE agent_id = ?",
-                            (now_ts + rearm_ttl, now_ts, agent_id),
-                        )
-                    elif ag["state"] in ("completed", "hibernating", "rollover_ready") and kind in (
-                        "task",
-                        "steer",
-                        "question",
-                        "review",
-                        "interrupt",
-                        "intervention",
-                    ):
-                        if ag["state"] == "hibernating":
-                            wake_reason = "WAKE_FROM_HIBERNATION"
-                        # Re-arm completed/hibernating agent for new work so watchdog monitors it if offline.
-                        conn.execute(
-                            "UPDATE agents SET state = 'working', lease_expires_at = MAX(lease_expires_at, ?), "
-                            "stalled_since = NULL, notified_dead_at = NULL, hibernated_at = NULL, "
-                            "rollover_requested_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? WHERE agent_id = ?",
-                            (now_ts + rearm_ttl, now_ts, agent_id),
-                        )
-                        ag["wake_count"] = 0
-                        ag["last_wake_at"] = None
-                    elif ag["state"] in ("stalled", "dead", "disconnected") and kind != "pause":
-                        conn.execute(
-                            "UPDATE agents SET lease_expires_at = MAX(lease_expires_at, ?), "
-                            "stalled_since = NULL, notified_dead_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? "
-                            "WHERE agent_id = ?",
-                            (now_ts + rearm_ttl, now_ts, agent_id),
-                        )
-                        ag["wake_count"] = 0
-                        ag["last_wake_at"] = None
-                    if (
-                        self.wake_cmd is not None
-                        and kind not in ("pause", "release", "hibernate")
-                        and int(ag["active_poll_count"]) == 0
-                        and ag["state"] in ("paused", "completed", "stalled", "dead", "disconnected", "hibernating", "rollover_ready")
-                    ):
-                        wake_count = int(ag["wake_count"])
-                        last_wake = float(ag["last_wake_at"] or 0.0)
-                        due_wait = float(self.settings["wake_backoff_s"]) * (2 ** wake_count)
-                        if wake_count < int(self.settings["max_wakes"]) and (
-                            ag["last_wake_at"] is None or now_ts - last_wake >= due_wait
-                        ):
-                            conn.execute(
-                                "UPDATE agents SET wake_count = ?, last_wake_at = ?, updated_at = ? WHERE agent_id = ?",
-                                (wake_count + 1, now_ts, now_ts, agent_id),
-                            )
-                            wake_needed = True
-
-                self.ledger.emit_event_locked(
-                    conn,
-                    agent_id,
-                    "message_queued",
-                    {"id": mid, "kind": kind, "task": task, "interrupt": interrupt, "require_readback": require_readback},
-                    now_ts,
-                )
-                msg_row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
-
-            # Read the session from the row as this send left it, the same row the claim check and the watchdog read.
-            now_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
-            session = self._session_state(dict(now_row) if now_row is not None else None, now_ts)
-            idle_owners = self._assignable_locked(conn, dot, agent_id, now_ts)
-            unassigned = (
-                kind in MAIN_WORK_KINDS
-                and session in UNHELD_SESSIONS
-                and msg_row["delivery_state"] in ("queued", "offered")
-                and not self._claim_held(msg_row)
-                # An open claim makes its claimant the agent id's one session (see _held_claims_locked).
-                and not self._held_claims_locked(conn, agent_id)[0]
-            )
-            # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
-            # and gets the notice from the watchdog after assign_after_s.
-            assign_notice = not deduped and unassigned and session == "none"
-            if assign_notice:
-                conn.execute(
-                    "UPDATE messages SET assign_notices = 1, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
-                    (now_ts, len(idle_owners), msg_row["id"]),
-                )
-                msg_row.update(assign_notices=1, last_assign_notice_at=now_ts, last_assign_idle=len(idle_owners))
-                self.ledger.emit_event_locked(
-                    conn,
-                    agent_id,
-                    "work_unassigned",
-                    {"id": msg_row["id"], "kind": kind, "task": task, "dot": dot, "session": session,
-                     "notice": 1, "assignable": idle_owners, "read_only": bool(msg_row.get("read_only"))},
-                    now_ts,
-                )
-            assignment = self._assignment_text(msg_row, dot, session, idle_owners) if unassigned else None
+        if request_id is not None:
+            prev = conn.execute("SELECT * FROM messages WHERE request_id = ?", (request_id,)).fetchone()
+            if prev is not None:
+                if prev["payload_hash"] != payload_sig:
+                    raise HubError(
+                        "REQUEST_ID_CONFLICT",
+                        f"request_id {request_id!r} already used with a different payload",
+                        status=409,
+                    )
+                msg_row = dict(prev)
+                deduped = True
 
         if not deduped:
-            if self.mirror.enabled:
-                try:
-                    m_err = self.mirror.mirror_mail(
-                        "to_agent",
-                        msg_row,
-                        dot=dot or None,
-                    )
-                except Exception as exc:
-                    m_err = f"mirror_mail: {self._scrub_hook_text(str(exc))}"
-                if m_err:
-                    with self.ledger.tx() as conn:
-                        self.ledger.emit_event_locked(conn, agent_id, "mirror_error", {"detail": m_err})
-            self.wake_hub.wake_agent(agent_id)
-            self.wake_hub.wake_events()
-            if wake_needed and self.wake_cmd and wake_agent_row is not None:
-                self._spawn_cmd_hook(
-                    self.wake_cmd,
-                    {
-                        "agent": agent_id,
-                        "project": msg_row["project"],
-                        "id": msg_row["id"],
-                        "dot": wake_agent_row.get("dot") or "-",
-                        "task": task or "-",
-                        "state": wake_agent_row["state"],
-                        "why": wake_reason,
-                        "age": str(round(max(0.0, now_ts - float(wake_agent_row["last_seen_at"])))),
-                        "hub_url": self.http_url,
-                    },
-                    "wake_triggered",
-                    agent_id,
-                )
-            elif assign_notice and self.wake_cmd:
-                self._spawn_cmd_hook(self.wake_cmd, self._assign_hook_values(msg_row, dot, now_ts), "wake_triggered", agent_id)
-
-        memory_warning: Optional[str] = None
-        if not deduped and kind in MEMORY_USER_KINDS and not _memory_managed_request(request_id):
-            memory_warning = _memory_capture(
-                "user", msg_row["project"], msg_row["agent_id"], msg_row["id"], msg_row["text"], memory_workspace
+            if kind in MAIN_WORK_KINDS:
+                dot = self._batch_dot_locked(conn, agent_id, project, dot, admitting_batch=bool(reserved))
+            mid = self._insert_message_locked(
+                conn,
+                request_id=request_id,
+                payload_hash=payload_sig,
+                direction="to_agent",
+                agent_id=agent_id,
+                project=project,
+                task=task,
+                kind=kind,
+                priority=priority,
+                interrupt=1 if interrupt else 0,
+                re_id=re_id,
+                text_body=text_body,
+                refs_json=json.dumps(refs),
+                delivery_state="queued",
+                created_at=now_ts,
+                created_at_iso=ts_iso,
+                require_readback=1 if require_readback else 0,
+                dot=dot,
+                read_only=read_only,
             )
-        out: Dict[str, Any] = {
-            "ok": True,
-            "deduped": deduped,
-            "message": self._format_msg_row(msg_row),
-            "agent_listening": bool(wake_agent_row and int(wake_agent_row["active_poll_count"]) > 0),
-            "session": session,
-            "assignable": idle_owners,
-            "assignment": assignment,
-            "route": self._route(dot) if assignment else None,
-            # The dot's account read Codex/Work usage used up, with no credits, at the last check.
-            "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
+            if wake_agent_row is not None:
+                ag = wake_agent_row
+                rearm_ttl = float(ag["lease_ttl_s"])
+                if kind == "pause":
+                    conn.execute(
+                        "UPDATE agents SET state = 'paused', updated_at = ? WHERE agent_id = ?",
+                        (now_ts, agent_id),
+                    )
+                elif kind == "resume" and ag["state"] in ("paused", "spinning", "hibernating", "rollover_ready"):
+                    conn.execute(
+                        "UPDATE agents SET state = 'working', lease_expires_at = MAX(lease_expires_at, ?), "
+                        "stalled_since = NULL, notified_dead_at = NULL, hibernated_at = NULL, "
+                        "rollover_requested_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? WHERE agent_id = ?",
+                        (now_ts + rearm_ttl, now_ts, agent_id),
+                    )
+                    ag["wake_count"] = 0
+                    ag["last_wake_at"] = None
+                elif kind == "release":
+                    conn.execute(
+                        "UPDATE agents SET state = 'completed', updated_at = ? WHERE agent_id = ?",
+                        (now_ts, agent_id),
+                    )
+                elif ag["state"] == "paused" and kind == "cancel":
+                    conn.execute(
+                        "UPDATE agents SET lease_expires_at = MAX(lease_expires_at, ?), updated_at = ? WHERE agent_id = ?",
+                        (now_ts + rearm_ttl, now_ts, agent_id),
+                    )
+                elif ag["state"] == "spinning" and kind in ("steer", "task", "answer", "review", "interrupt", "cancel"):
+                    # Human steering clears spinning lockout so agent can continue under new direction.
+                    conn.execute(
+                        "UPDATE agents SET state = 'working', lease_expires_at = MAX(lease_expires_at, ?), "
+                        "stalled_since = NULL, notified_dead_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? "
+                        "WHERE agent_id = ?",
+                        (now_ts + rearm_ttl, now_ts, agent_id),
+                    )
+                    ag["wake_count"] = 0
+                    ag["last_wake_at"] = None
+                elif ag["state"] == "registered" and kind in (
+                    "task",
+                    "steer",
+                    "question",
+                    "review",
+                    "interrupt",
+                    "intervention",
+                ):
+                    conn.execute(
+                        "UPDATE agents SET lease_expires_at = MAX(lease_expires_at, ?), "
+                        "stalled_since = NULL, notified_dead_at = NULL, updated_at = ? WHERE agent_id = ?",
+                        (now_ts + rearm_ttl, now_ts, agent_id),
+                    )
+                elif ag["state"] in ("completed", "hibernating", "rollover_ready") and kind in (
+                    "task",
+                    "steer",
+                    "question",
+                    "review",
+                    "interrupt",
+                    "intervention",
+                ):
+                    if ag["state"] == "hibernating":
+                        wake_reason = "WAKE_FROM_HIBERNATION"
+                    # Re-arm completed/hibernating agent for new work so watchdog monitors it if offline.
+                    conn.execute(
+                        "UPDATE agents SET state = 'working', lease_expires_at = MAX(lease_expires_at, ?), "
+                        "stalled_since = NULL, notified_dead_at = NULL, hibernated_at = NULL, "
+                        "rollover_requested_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? WHERE agent_id = ?",
+                        (now_ts + rearm_ttl, now_ts, agent_id),
+                    )
+                    ag["wake_count"] = 0
+                    ag["last_wake_at"] = None
+                elif ag["state"] in ("stalled", "dead", "disconnected") and kind != "pause":
+                    conn.execute(
+                        "UPDATE agents SET lease_expires_at = MAX(lease_expires_at, ?), "
+                        "stalled_since = NULL, notified_dead_at = NULL, wake_count = 0, last_wake_at = NULL, updated_at = ? "
+                        "WHERE agent_id = ?",
+                        (now_ts + rearm_ttl, now_ts, agent_id),
+                    )
+                    ag["wake_count"] = 0
+                    ag["last_wake_at"] = None
+                if (
+                    self.wake_cmd is not None
+                    and kind not in ("pause", "release", "hibernate")
+                    and int(ag["active_poll_count"]) == 0
+                    and ag["state"] in ("paused", "completed", "stalled", "dead", "disconnected", "hibernating", "rollover_ready")
+                ):
+                    wake_count = int(ag["wake_count"])
+                    last_wake = float(ag["last_wake_at"] or 0.0)
+                    due_wait = float(self.settings["wake_backoff_s"]) * (2 ** wake_count)
+                    if wake_count < int(self.settings["max_wakes"]) and (
+                        ag["last_wake_at"] is None or now_ts - last_wake >= due_wait
+                    ):
+                        conn.execute(
+                            "UPDATE agents SET wake_count = ?, last_wake_at = ?, updated_at = ? WHERE agent_id = ?",
+                            (wake_count + 1, now_ts, now_ts, agent_id),
+                        )
+                        wake_needed = True
+
+            self.ledger.emit_event_locked(
+                conn,
+                agent_id,
+                "message_queued",
+                {"id": mid, "kind": kind, "task": task, "interrupt": interrupt, "require_readback": require_readback},
+                now_ts,
+            )
+            msg_row = dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
+
+        # Read the session from the row as this send left it, the same row the claim check and the watchdog read.
+        now_row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        session = self._session_state(dict(now_row) if now_row is not None else None, now_ts)
+        idle_owners = [a for a in self._assignable_locked(conn, dot, agent_id, now_ts) if a not in reserved]
+        unassigned = self._needs_assignment_locked(conn, msg_row, session)
+        # Notice at once only for an agent id no session ever held; a lapsed session keeps its own wake path
+        # and gets the notice from the watchdog after assign_after_s.
+        assign_notice = not deduped and unassigned and session == "none"
+        if assign_notice:
+            conn.execute(
+                "UPDATE messages SET assign_notices = 1, last_assign_notice_at = ?, last_assign_idle = ? WHERE id = ?",
+                (now_ts, len(idle_owners), msg_row["id"]),
+            )
+            msg_row.update(assign_notices=1, last_assign_notice_at=now_ts, last_assign_idle=len(idle_owners))
+            self.ledger.emit_event_locked(
+                conn,
+                agent_id,
+                "work_unassigned",
+                {"id": msg_row["id"], "kind": kind, "task": task, "dot": dot, "session": session,
+                 "notice": 1, "assignable": idle_owners, "read_only": bool(msg_row.get("read_only"))},
+                now_ts,
+            )
+        assignment = self._assignment_text(msg_row, dot, session, idle_owners) if unassigned else None
+
+        def after_commit() -> Dict[str, Any]:
+            if not deduped:
+                if self.mirror.enabled:
+                    try:
+                        m_err = self.mirror.mirror_mail(
+                            "to_agent",
+                            msg_row,
+                            dot=dot or None,
+                        )
+                    except Exception as exc:
+                        m_err = f"mirror_mail: {self._scrub_hook_text(str(exc))}"
+                    if m_err:
+                        with self.ledger.tx() as conn:
+                            self.ledger.emit_event_locked(conn, agent_id, "mirror_error", {"detail": m_err})
+                self.wake_hub.wake_agent(agent_id)
+                self.wake_hub.wake_events()
+                if wake_needed and self.wake_cmd and wake_agent_row is not None:
+                    self._spawn_cmd_hook(
+                        self.wake_cmd,
+                        {
+                            "agent": agent_id,
+                            "project": msg_row["project"],
+                            "id": msg_row["id"],
+                            "dot": wake_agent_row.get("dot") or "-",
+                            "task": task or "-",
+                            "state": wake_agent_row["state"],
+                            "why": wake_reason,
+                            "age": str(round(max(0.0, now_ts - float(wake_agent_row["last_seen_at"])))),
+                            "hub_url": self.http_url,
+                        },
+                        "wake_triggered",
+                        agent_id,
+                    )
+                elif assign_notice and self.wake_cmd:
+                    self._spawn_cmd_hook(self.wake_cmd, self._assign_hook_values(msg_row, dot, now_ts), "wake_triggered", agent_id)
+
+            memory_warning: Optional[str] = None
+            if not deduped and kind in MEMORY_USER_KINDS and not _memory_managed_request(request_id):
+                memory_warning = _memory_capture(
+                    "user", msg_row["project"], msg_row["agent_id"], msg_row["id"], msg_row["text"], memory_workspace
+                )
+            out: Dict[str, Any] = {
+                "ok": True,
+                "deduped": deduped,
+                "message": self._format_msg_row(msg_row),
+                "agent_listening": bool(wake_agent_row and int(wake_agent_row["active_poll_count"]) > 0),
+                "session": session,
+                "assignable": idle_owners,
+                "assignment": assignment,
+                "route": self._route(dot) if assignment else None,
+                # The dot's account read Codex/Work usage used up, with no credits, at the last check.
+                "dot_limit": self._usage_known(dot, ("limit",)) if assignment else None,
+            }
+            if memory_warning:
+                print(f"subdots: {memory_warning}", file=sys.stderr, flush=True)
+            return out
+
+        return msg_row["id"], after_commit
+
+    def local_dispatch(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Commit one ordered receipt and its messages together, before notifying any worker."""
+        batch_id, project, items = _dispatch_items(params)
+        signature = hash_payload([project, items])
+        callbacks: List[Callable[[], Dict[str, Any]]] = []
+        with self.ledger.tx() as conn:
+            prior = conn.execute("SELECT payload_hash FROM batch_items WHERE batch_id = ? AND position = 0", (batch_id,)).fetchone()
+            if prior is not None:
+                if prior["payload_hash"] != signature:
+                    raise HubError("BATCH_CONFLICT", "batch_id already used for different work or order", status=409)
+            else:
+                reserved = [item["agent_id"] for item in items]
+                for position, item in enumerate(items):
+                    agent = conn.execute("SELECT project, dot FROM agents WHERE agent_id = ?", (item["agent_id"],)).fetchone()
+                    if agent and (agent["project"] != project or item.get("dot", agent["dot"]) != agent["dot"]):
+                        raise HubError("BATCH_SCOPE", f"{item['agent_id']} belongs to a different project or dot", status=409)
+                    mid, notify = self._enqueue_locked(conn, item, reserved=reserved)
+                    conn.execute(
+                        "INSERT INTO batch_items(batch_id, position, message_id, payload_hash) VALUES (?, ?, ?, ?)",
+                        (batch_id, position, mid, signature),
+                    )
+                    callbacks.append(notify)
+        for notify in callbacks:
+            notify()
+        return {**self._batch_snapshot(batch_id), "deduped": prior is not None}
+
+    def _batch_snapshot(self, batch_id: str) -> Dict[str, Any]:
+        with self.ledger._lock:
+            conn = self.ledger._conn
+            receipt = conn.execute(
+                "SELECT message_id FROM batch_items WHERE batch_id = ? ORDER BY position", (batch_id,),
+            ).fetchall()
+            if not receipt:
+                raise HubError("UNKNOWN_BATCH", "batch_id not found in this hub", status=404)
+            now = utc_now_ts()
+            items = [self._batch_item_locked(conn, row[0], now) for row in receipt]
+        counts = {name: 0 for name in ("completed", "pending", "attention", "cancelled")}
+        for item in items:
+            counts[item["state"]] += 1
+        return {
+            "ok": True, "batch_id": batch_id, "project": items[0]["project"], "items": items, "counts": counts,
+            "all_completed": counts["completed"] == len(items),
         }
-        if memory_warning:
-            print(f"subdots: {memory_warning}", file=sys.stderr, flush=True)
-        return out
+
+    def _batch_item_locked(self, conn: sqlite3.Connection, mid: str, now: float) -> Dict[str, Any]:
+        msg = conn.execute(
+            "SELECT id, agent_id, project, task, kind, dot, read_only, require_readback, delivery_state, claimed_epoch "
+            "FROM messages WHERE id = ?", (mid,),
+        ).fetchone()
+        agent_id = msg["agent_id"]
+        agent = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+        session = self._session_state(dict(agent) if agent else None, now)
+        delivery = msg["delivery_state"]
+        dot = msg["dot"] or (agent["dot"] if agent else "")
+        assignment = None
+        if self._needs_assignment_locked(conn, dict(msg), session):
+            idle = self._assignable_locked(conn, dot, agent_id, now)
+            assignment = self._scrub_hook_text(self._assignment_text(dict(msg), dot, session, idle))
+        # A trailing note or ACK must not hide the answer. A question closes delivery too, but needs the owner.
+        reply = conn.execute(
+            "SELECT id, kind, text, refs_json, created_at_iso FROM messages WHERE agent_id = ? "
+            "AND direction = 'to_local' AND re_id = ? "
+            "ORDER BY kind IN ('result','answer','block','question','exec_interrupted') DESC, rowid DESC LIMIT 1",
+            (agent_id, mid),
+        ).fetchone()
+        state = "pending"
+        if delivery == "cancelled":
+            state = "cancelled"
+        elif delivery == "answered":
+            state = "completed" if reply and reply["kind"] in ("answer", "result") else "attention"
+        elif delivery == "unacked_failed" or (agent and agent["state"] in ("dead", "stalled", "spinning")):
+            state = "attention"
+        elif delivery == "acked" and agent and agent["state"] == "blocked" and agent["task"] == msg["task"]:
+            state = "attention"
+        latest = None
+        if reply:
+            body = self._scrub_hook_text(reply["text"])
+            latest = {
+                "id": reply["id"], "kind": reply["kind"], "at": reply["created_at_iso"],
+                "text": body[:BATCH_PREVIEW_CHARS], "truncated": len(body) > BATCH_PREVIEW_CHARS,
+                "refs": [self._scrub_hook_text(ref) for ref in json.loads(reply["refs_json"])],
+            }
+        return {
+            "id": mid, "agent_id": agent_id, "project": msg["project"], "dot": dot, "assignment": assignment,
+            "kind": msg["kind"], "task": self._scrub_hook_text(msg["task"]), "state": state,
+            "read_only": bool(msg["read_only"]), "require_readback": bool(msg["require_readback"]),
+            "delivery": delivery, "session": session, "claimed": self._claim_held(dict(msg)),
+            "agent_state": agent["state"] if agent else None,
+            "last_seen_age_s": round(max(0.0, now - agent["last_seen_at"]), 2) if agent else None,
+            "reply": latest,
+        }
+
+    def _batch_reply_page(self, batch_id: str, reply_id: str, offset: int) -> Dict[str, Any]:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise HubError("INVALID_INPUT", "offset must be a non-negative character index")
+        with self.ledger._lock:
+            reply = self.ledger._conn.execute(
+                "SELECT r.text FROM batch_items b JOIN messages m ON m.id = b.message_id "
+                "JOIN messages r ON r.re_id = m.id AND r.agent_id = m.agent_id "
+                "WHERE b.batch_id = ? AND r.id = ? AND r.direction = 'to_local'", (batch_id, reply_id),
+            ).fetchone()
+        if reply is None:
+            raise HubError("UNKNOWN_REPLY", "reply_id not found in this batch", status=404)
+        # Redact the complete message before slicing so neither page exposes a split match.
+        body = self._scrub_hook_text(reply["text"])
+        if offset > len(body):
+            raise HubError("INVALID_INPUT", "offset exceeds reply length")
+        end = min(offset + BATCH_PAGE_CHARS, len(body))
+        return {
+            "ok": True, "batch_id": batch_id, "reply_id": reply_id, "text": body[offset:end],
+            "offset": offset, "next_offset": end if end < len(body) else None,
+        }
+
+    @staticmethod
+    def _batch_waiting(snapshot: Dict[str, Any]) -> bool:
+        counts = snapshot["counts"]
+        return counts["pending"] > 0 and not (counts["attention"] or counts["cancelled"])
+
+    def local_batch_status(
+        self, params: Dict[str, Any], disconnected: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        if params.keys() - {"batch_id", "timeout_s", "reply_id", "offset"}:
+            raise HubError("INVALID_INPUT", "unsupported batch-status argument")
+        batch_id = validate_token("batch_id", params.get("batch_id"))
+        timeout = validate_finite_float("timeout_s", params.get("timeout_s", 0), minimum=0, maximum=3600)
+        if "reply_id" in params:
+            if timeout:
+                raise HubError("INVALID_INPUT", "reply pages cannot be combined with a wait")
+            return self._batch_reply_page(batch_id, validate_token("reply_id", params["reply_id"]), params.get("offset", 0))
+        if "offset" in params:
+            raise HubError("INVALID_INPUT", "offset requires reply_id")
+        deadline = time.monotonic() + timeout
+        while True:
+            observed = self.wake_hub.current_events_gen()
+            snapshot = self._batch_snapshot(batch_id)
+            if not self._batch_waiting(snapshot):
+                return snapshot
+            if self.wake_hub.stop_event.is_set() or (disconnected and disconnected()):
+                return {**snapshot, "stopping": True}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {**snapshot, "timed_out": timeout > 0}
+            self.wake_hub.wait_events(observed, min(remaining, 5.0))
 
     def local_await_reply(self, params: Dict[str, Any]) -> Dict[str, Any]:
         agent_id = validate_token("agent_id", params.get("agent_id"))
@@ -8956,6 +9191,28 @@ class SubdotsHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._conn_sem.release()
 
 
+def _socket_disconnected(sock: Optional[socket.socket]) -> bool:
+    if sock is None:
+        return True
+    try:
+        r, _, _ = select.select([sock], [], [], 0.0)
+        if not r:
+            return False
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+        prev_t = sock.gettimeout()
+        try:
+            sock.settimeout(0.0)
+            peeked = sock.recv(1, flags)
+        finally:
+            with contextlib.suppress(OSError):
+                sock.settimeout(prev_t)
+        return peeked == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 class SubdotsHTTPHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "subdots"
@@ -8980,26 +9237,7 @@ class SubdotsHTTPHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(code, {"error": message or "http error", "code": f"HTTP_{code}"}, close=True)
 
     def _peer_disconnected(self) -> bool:
-        sock = getattr(self, "connection", None)
-        if sock is None:
-            return True
-        try:
-            r, _, _ = select.select([sock], [], [], 0.0)
-            if not r:
-                return False
-            flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
-            prev_t = sock.gettimeout()
-            try:
-                sock.settimeout(0.0)
-                peeked = sock.recv(1, flags)
-            finally:
-                with contextlib.suppress(OSError):
-                    sock.settimeout(prev_t)
-            return peeked == b""
-        except BlockingIOError:
-            return False
-        except OSError:
-            return True
+        return _socket_disconnected(getattr(self, "connection", None))
 
     def _send_json(self, status: int, obj: Any, close: bool = True) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -9715,7 +9953,7 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
                         self.connection.settimeout(15.0)
                 return
 
-            if method in ("message.await", "events.await_any"):
+            if method in ("message.await", "events.await_any", "batch.status"):
                 raw_tout = params.get("timeout_s")
                 extra_tout = 60.0 if not isinstance(raw_tout, (int, float)) or isinstance(raw_tout, bool) else max(0.0, min(float(raw_tout), 3600.0))
                 with contextlib.suppress(OSError):
@@ -9811,6 +10049,10 @@ class ControlSocketHandler(socketserver.StreamRequestHandler):
         if method == "message.send_read_only":
             # A marked send has a name of its own: a hub older than the mark does not know it and queues nothing.
             return core.local_send({**params, "read_only": True})
+        if method == "batch.dispatch":
+            return core.local_dispatch(params)
+        if method == "batch.status":
+            return core.local_batch_status(params, disconnected=lambda: _socket_disconnected(self.connection))
         if method == "message.await":
             return core.local_await_reply(params)
         if method == "message.inbox":
@@ -10813,6 +11055,59 @@ def local_mcp_tools() -> List[Dict[str, Any]]:
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
         },
         {
+            "name": "subdots_dispatch",
+            "description": (
+                "Queue 1–6 independent tasks for distinct agents in one project, atomically. "
+                "Use a new batch_id per batch. Retrying identical items in the same order returns their current status. "
+                "The receipt stays in this hub's ledger. Limit: 256 KiB as ASCII JSON."
+            ),
+            "inputSchema": {
+                "type": "object", "additionalProperties": False,
+                "required": ["batch_id", "project", "items"],
+                "properties": {
+                    "batch_id": {"type": "string", "pattern": TOKEN_RE.pattern},
+                    "project": {"type": "string", "pattern": TOKEN_RE.pattern},
+                    "items": {
+                        "type": "array", "minItems": 1, "maxItems": MAX_BATCH_ITEMS,
+                        "items": {
+                            "type": "object", "additionalProperties": False,
+                            "required": ["agent_id", "task", "text"],
+                            "properties": {
+                                "agent_id": {"type": "string", "pattern": TOKEN_RE.pattern},
+                                "task": {"type": "string", "minLength": 1, "maxLength": MAX_TEXT_LEN},
+                                "text": {"type": "string", "minLength": 1},
+                                "kind": {"type": "string", "enum": list(BATCH_KINDS)},
+                                "dot": {"type": "string", "pattern": TOKEN_RE.pattern},
+                                "refs": {"type": "array", "maxItems": 32,
+                                         "items": {"type": "string", "maxLength": MAX_TEXT_LEN}},
+                                "read_only": {"type": "boolean", "description": "Mark this work read-only in its assignment and delivery."},
+                                "require_readback": {"type": "boolean"},
+                            },
+                        },
+                    },
+                },
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "subdots_batch_status",
+            "description": (
+                "Read a batch's delivery states, worker availability and replies without marking them read. "
+                "Wait up to timeout_s for completion, cancellation or an item needing attention. "
+                "For more than 2000 characters, pass reply_id and follow next_offset until null, without a timeout."
+            ),
+            "inputSchema": {
+                "type": "object", "additionalProperties": False, "required": ["batch_id"],
+                "properties": {
+                    "batch_id": {"type": "string", "pattern": TOKEN_RE.pattern},
+                    "reply_id": {"type": "string", "pattern": TOKEN_RE.pattern},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "timeout_s": {"type": "number", "minimum": 0, "maximum": 3600},
+                },
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
             "name": "subdots_steer",
             "description": (
                 "Steer a working or waiting Dots sub-agent mid-task (optionally interrupting an in-flight exec). "
@@ -10973,6 +11268,8 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
     sem = threading.BoundedSemaphore(16)
     in_flight: List[Tuple[threading.Thread, bool, float]] = []
     flight_lock = threading.Lock()
+    input_done = threading.Event()
+    batch_waiters: Set[threading.Thread] = set()
     sock_lock = threading.Lock()
     active_socks: List[socket.socket] = []
     cancel_tracker: Tuple[threading.Lock, List[socket.socket]] = (sock_lock, active_socks)
@@ -11045,6 +11342,28 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                         )
                     elif name == "subdots_send":
                         out = main_send(state_dir, args)
+                    elif name == "subdots_dispatch":
+                        out = _batch_rpc(state_dir, "batch.dispatch", args)
+                    elif name == "subdots_batch_status":
+                        # Drain an immediately available result even if the caller closed stdin after writing.
+                        timeout = validate_finite_float("timeout_s", args.get("timeout_s", 0), minimum=0, maximum=3600)
+                        if timeout and "reply_id" in args:
+                            raise HubError("INVALID_INPUT", "reply pages cannot be combined with a wait")
+                        probe = {**args, "timeout_s": 0} if timeout else args
+                        out = _batch_rpc(state_dir, "batch.status", probe)
+                        if timeout and "counts" in out and HubCore._batch_waiting(out) and not out.get("stopping"):
+                            with flight_lock:
+                                wait = not input_done.is_set()
+                                if wait:
+                                    batch_waiters.add(threading.current_thread())
+                            if wait:
+                                try:
+                                    out = _batch_rpc(state_dir, "batch.status", args, cancel_tracker=cancel_tracker)
+                                finally:
+                                    with flight_lock:
+                                        batch_waiters.discard(threading.current_thread())
+                            else:
+                                out["stopping"] = True
                     elif name == "subdots_steer":
                         p = dict(args)
                         p["kind"] = "interrupt" if p.get("interrupt") else "steer"
@@ -11122,10 +11441,11 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
                             "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": False},
                         }
                 except Exception as exc:
+                    code = f"[{exc.code}] " if isinstance(exc, HubError) else ""
                     resp = {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": {"content": [{"type": "text", "text": f"ERROR: {redact(str(exc))}"}], "isError": True},
+                        "result": {"content": [{"type": "text", "text": f"ERROR: {code}{redact(str(exc))}"}], "isError": True},
                     }
             else:
                 resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
@@ -11179,7 +11499,7 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
             # default), and for send/steer also the hub auto-start and the call made again after it.
             tool_name = req["params"].get("name") if isinstance(req.get("params"), dict) else None
             own_timeout = CONTROL_RPC_TIMEOUT_S
-            if req.get("method") == "tools/call" and tool_name in ("subdots_send", "subdots_steer"):
+            if req.get("method") == "tools/call" and tool_name in ("subdots_send", "subdots_steer", "subdots_dispatch"):
                 own_timeout = 2 * CONTROL_RPC_TIMEOUT_S + HUB_START_TIMEOUT_S + 30.0
             th = threading.Thread(target=_handle_req, args=(req,), daemon=True)
             with flight_lock:
@@ -11188,7 +11508,8 @@ def cmd_mcp_stdio(a: argparse.Namespace) -> int:
             th.start()
         if not closing.is_set():
             with flight_lock:
-                fast_pending = [(t, dl) for t, blk, dl in in_flight if not blk]
+                input_done.set()
+                fast_pending = [(t, dl) for t, blk, dl in in_flight if not blk and t not in batch_waiters]
             for th, dl in fast_pending:
                 th.join(timeout=max(0.0, dl - time.monotonic()))
     finally:
@@ -12555,6 +12876,66 @@ def cmd_local_status(a: argparse.Namespace) -> int:
             f"doing={sanitize_terminal(ag['doing'] or '-')} next={sanitize_terminal(ag['next_step'] or '-')}"
         )
     return 0
+
+
+def _batch_rpc(state_dir: str, method: str, params: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+    try:
+        if method == "batch.dispatch":
+            return main_control_rpc(state_dir, method, params)
+        timeout = validate_finite_float("timeout_s", params.get("timeout_s", 0), minimum=0, maximum=3600)
+        return control_rpc(state_dir, method, params, timeout=timeout + 10, **kwargs)
+    except HubError as exc:
+        if exc.code != "UNKNOWN_METHOD":
+            raise
+        raise HubError("HUB_OUTDATED", "restart the hub on this version to use batches", status=409) from exc
+
+
+def cmd_local_batch(a: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(a.state_dir)
+    if a.cmd == "dispatch":
+        raw = sys.stdin.read(MAX_BATCH_BYTES + 1)
+        if len(raw) > MAX_BATCH_BYTES:
+            raise HubError("INVALID_INPUT", f"dispatch exceeds {MAX_BATCH_BYTES} characters")
+        try:
+            params = json.loads(raw)
+        except RecursionError as exc:
+            raise HubError("INVALID_INPUT", "dispatch JSON is too deeply nested") from exc
+        if not isinstance(params, dict):
+            raise HubError("INVALID_INPUT", "expected a JSON object with batch_id, project and items on stdin")
+        result = _batch_rpc(state_dir, "batch.dispatch", params)
+    else:
+        params = {"batch_id": a.batch_id, "timeout_s": a.timeout}
+        if a.reply is not None:
+            params["reply_id"] = a.reply
+        if a.offset is not None:
+            params["offset"] = a.offset
+        result = _batch_rpc(state_dir, "batch.status", params)
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False))
+    elif "reply_id" in result:
+        print(sanitize_terminal(result["text"]))
+        if result["next_offset"] is not None:
+            print(f"[continue with --offset {result['next_offset']}]", file=sys.stderr)
+    else:
+        counts = " ".join(f"{k}={v}" for k, v in result["counts"].items())
+        print(f"BATCH {result['batch_id']} project={result['project']} {counts}")
+        for item in result["items"]:
+            print(sanitize_terminal(
+                f"  {item['agent_id']} {item['id']} {item['state']} {item['delivery']} "
+                f"session={item['session']} agent={item['agent_state'] or '-'} {item['task']}"
+            ))
+            if item["assignment"]:
+                print(sanitize_terminal(item["assignment"]))
+            reply = item["reply"]
+            if reply:
+                print(sanitize_terminal(f"    {reply['kind']} {reply['id']}: {reply['text']}"))
+                if reply["truncated"]:
+                    print(f"    [truncated: use batch-status {result['batch_id']} --reply {reply['id']}]")
+                for ref in reply["refs"]:
+                    print(sanitize_terminal(f"    ref: {ref}"))
+        if result.get("timed_out"):
+            print("Wait timed out. The assignments remain active.")
+    return 3 if result.get("timed_out") or result.get("stopping") else 0
 
 
 def cmd_local_send(a: argparse.Namespace) -> int:
@@ -14390,6 +14771,15 @@ def build_parser() -> argparse.ArgumentParser:
     add_state_flags(st)
     st.add_argument("agent", nargs="?")
 
+    dispatch = sub.add_parser("dispatch", help="queue 1–6 independent assignments from JSON on stdin")
+    add_state_flags(dispatch)
+    batch = sub.add_parser("batch-status", help="collect one batch's replies without marking them read")
+    add_state_flags(batch)
+    batch.add_argument("batch_id")
+    batch.add_argument("--reply", help="read one reply by ID, in pages of 65536 characters")
+    batch.add_argument("--offset", type=int, help="resume a reply at next_offset")
+    batch.add_argument("--timeout", type=float, default=0, help="wait up to 3600 seconds for completion or attention")
+
     sd = sub.add_parser("send", help="send steering/task/answer/review to a sub-agent")
     add_state_flags(sd)
     sd.add_argument("agent")
@@ -14724,6 +15114,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "provision": cmd_local_provision,
             "agents": cmd_local_agents,
             "status": cmd_local_status,
+            "dispatch": cmd_local_batch,
+            "batch-status": cmd_local_batch,
             "send": cmd_local_send,
             "steer": cmd_local_steer,
             "ask": cmd_local_ask,

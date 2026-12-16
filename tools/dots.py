@@ -129,7 +129,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 VERSION = "1.7.1"
-DOTOMATION_REPO_URL = "https://github.com/remorser58/dotomation"
+DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"
 ASTRA_ROLES = ("worker", "reviewer", "coordinator")
@@ -1217,7 +1217,7 @@ def compile_wgpt_connector_instructions(role: Optional[str] = None, mode: str = 
         "text": text,
     }
 VERSION_LINE = re.compile(rb'^VERSION = "([0-9]+(?:\.[0-9]+)+)"\r?$', re.MULTILINE)
-UPDATE_API = "https://api.github.com/repos/remorser58/dotomation/releases/latest"
+UPDATE_API = "https://api.github.com/repos/remorser58/Dotomation/releases/latest"
 # One checksum file covers every tool of a release. Releases up to 1.7.0 carried dots.py.sha256 instead: a dots.py
 # of those releases looked for a newer release after its commands and installed it by that file. It finds no such
 # file in a release made since, so a release reaches a computer only when someone runs `update` there.

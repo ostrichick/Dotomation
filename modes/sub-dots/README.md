@@ -91,7 +91,7 @@ python3 tools/subdots.py contract set review-1 \
 python3 tools/subdots.py install-git-hooks /path/to/repo --agent worker-1
 ```
 
-- **로컬 MCP (`python3 tools/subdots.py mcp-stdio`):** 15개 도구(`subdots_list_agents`, `subdots_agent_status`, `subdots_inbox`, `subdots_mark_read`, `subdots_send`, `subdots_steer`, `subdots_await_reply`, `subdots_events`, `subdots_control`, `subdots_set_contract`, `subdots_get_contract`, `subdots_clear_contract`, `subdots_brief`, `subdots_await_any`, `subdots_astra_profile`) + `initialize.instructions` 제공.
+- **로컬 MCP (`python3 tools/subdots.py mcp-stdio`):** 17개 도구(`subdots_list_agents`, `subdots_agent_status`, `subdots_inbox`, `subdots_mark_read`, `subdots_send`, `subdots_dispatch`, `subdots_batch_status`, `subdots_steer`, `subdots_await_reply`, `subdots_events`, `subdots_control`, `subdots_set_contract`, `subdots_get_contract`, `subdots_clear_contract`, `subdots_brief`, `subdots_await_any`, `subdots_astra_profile`) + `initialize.instructions` 제공.
 - **역방향 HTTP MCP (`/<token>/mcp` 또는 `/a/<agent_token>/mcp`):** `initialize.instructions` + 13개 도구(`subdots_register`, `subdots_resume`, `subdots_wait`, `subdots_step`, `subdots_reply`, `subdots_ack`, `subdots_heartbeat`, `subdots_checkpoint`, `subdots_hibernate`, `subdots_read`, `subdots_patch`, `subdots_exec`, `subdots_git_status`, `--profile-sha` 지원) 제공.
 - **Antigravity / Claude 훅 자동 설치 (`install-host-hooks`):**
   ```bash
@@ -144,5 +144,44 @@ python3 tools/subdots.py await-any --timeout 1800 --json
 - **도어벨이 정하는 실행 위치:** 도어벨 첫 줄 끝에 허브 호스트(`host=<hostname>`, 그 호스트에서 `hostname`이 내는 값)가 붙고, `hub start --connector <DOT>=<이름>`(닷마다 하나, 여러 번 지정 가능, `hub start --recorded`가 그대로 유지)을 주면 그 닷의 커넥터 이름도 들어갑니다. `send` 결과와 `brief`의 `UNASSIGNED` 항목에는 같은 값이 `route`로 나옵니다. 1~3 단계는 그 호스트에서 그 커넥터로만 실행하고, 다른 컴퓨터(예: 연결된 컴퓨터에서 ssh)를 거치지 않습니다. 그 커넥터를 쓸 수 없으면 `HUB_CONNECTOR_UNAVAILABLE <id>: <이유>`로 답하고 멈춥니다. 거절이 아니며, 작업은 대기열에 남고 허브가 다시 알립니다.
 - **도어벨을 닷 채팅에 넣기:** Aside가 닷 계정으로 로그인된 컴퓨터에서 `dots.py dot-doorbell --dot <DOT> --file <파일 또는 ->`이 도어벨(또는 `send --json` 결과 전체)을 그 닷의 채팅에 한 번만 넣습니다. 채팅에 메시지 id가 이미 있으면 보내지 않습니다(`already`). ChatGPT는 보내지 않은 글을 채팅이 열리고 잠시 뒤 입력칸에 되살리고, 그 위에 붙여 넣으면 도어벨 두 개가 한 메시지로 갑니다. 그래서 입력칸이 3초 동안 비어 있을 때만 붙여 넣고, 앞선 실행이 남긴 같은 도어벨은 다시 붙여 넣지 않고 그대로 보내며, 보내기는 한 번만 누릅니다. 결과는 `DOORBELL <DOT> sent <id> profile=<p8>`, 또는 행동 하나가 붙은 `not sent`/`unconfirmed` 한 줄(종료 코드 1)입니다. `--check`는 채팅만 열어 보고 아무것도 붙여 넣지 않습니다.
 - **닷 계정의 Codex·Work 사용량:** 메인 작업이 도어벨 뒤에도 배정되지 않고 기다리면, 허브가 그 닷 계정의 사용량 페이지를 읽기만 해서 작업 옆에 보여 줍니다(`--usage-cmd`, 기본은 `subdots.py` 옆의 `dots.py dot-usage --dot {dot}`; 다시 알릴 때와, 작업이 기다리는 동안 닷마다 최대 30분에 한 번). 주간 한도가 0%이고 크레딧도 0이면 `DOT_LIMIT <DOT> Codex/Work usage used up, resets in 5d 23h (...); action: wait for the reset or add credits at https://chatgpt.com/settings/usage` 한 줄을 이후 그 닷으로 보내는 `send` 결과와 `brief`에 내고, 상태가 바뀔 때만 `dot_limit` 이벤트(`await-any`가 깨어남)와 `--notify-cmd`(`{why}=DOT_LIMIT`)로 알립니다. 읽지 못하면 `DOT_USAGE <DOT> unreadable: <이유>; action: <행동 하나>`를 냅니다. 이 한도가 차면 닷이 서브에이전트를 소환하지 못하는지는 확인되지 않았습니다(OpenAI 도움말이 '새 작업을 못 연다'고 한 것은 닷 자체의 일일 작업 한도입니다). 크레딧 구매·리셋 사용·계정 전환은 하지 않고, 작업은 대기열에 그대로 남습니다.
+
+## 여러 워커에게 한 번에 배정하기
+
+허브를 시작한 컴퓨터에서 실행하세요. 다음 예시는 같은 프로젝트의 두 워커에게 서로 독립적인 작업을 맡겨요. 작업을 등록해도 워커가 자동으로 생성되지는 않아요. 연결된 세션이 없다면 `brief`의 배정 안내나 기존 알림 훅을 확인하세요.
+
+```bash
+python3 tools/subdots.py dispatch <<'JSON'
+{
+  "batch_id": "review-42",
+  "project": "myproj",
+  "items": [
+    {"agent_id":"worker-1", "task":"build", "text":"빌드 결과와 로그 경로를 보고해 줘."},
+    {"agent_id":"review-1", "task":"review", "kind":"review", "text":"변경 범위와 호환성을 검토해 줘.", "read_only":true, "require_readback":true}
+  ]
+}
+JSON
+python3 tools/subdots.py batch-status review-42 --timeout 30 --json
+```
+
+- 서로 다른 워커 1~6명에게 배정해요. 입력은 ASCII로 이스케이프한 JSON 기준 256 KiB까지예요. 허브가 한 항목이라도 거부하면 아무 작업도 등록하지 않아요.
+- 응답이 끊겼다면 같은 `batch_id`와 같은 순서로 다시 보내세요. 기존 메시지 ID와 최신 상태를 돌려줘요. 내용을 바꾸려면 새 ID를 쓰세요.
+- `batch-status`는 기본적으로 즉시 반환해요. `--timeout`은 최대 3,600초예요. 대기 시간이 지나면 종료 코드 3을 반환하고 작업은 계속돼요. 모든 결과가 도착하거나 확인이 필요한 작업 또는 취소가 있으면 먼저 반환해요. 성공 여부는 `all_completed`로 확인하세요.
+- `attention`이면 질문·차단·정체 여부를 확인하세요. 후속 지시는 기존 `steer`로 해당 워커에게만 보내세요. 상태를 갱신하려면 워커가 최초 작업의 메시지 ID에 `--re`로 결과를 회신해야 해요.
+- 대기 중인 작업에 지정된 프로젝트와 Dot을 확인하세요. 배정할 때 Dot을 생략하면 해당 워커의 기존 작업에 지정된 Dot을 사용해요. 지정된 Dot이 없으면 등록할 때 선택할 수 있어요. 소속이 충돌하면 `BATCH_SCOPE`로 거부해요.
+- 조회는 답변을 읽음으로 표시하지 않아요. `read_only`는 메시지 표시예요. 쓰기 제한을 강제하려면 위의 워커 계약도 설정하세요.
+
+### 긴 답변 읽기
+
+`items[].reply.truncated`가 참이면 `reply.id`로 해당 답변만 읽으세요. 한 페이지에는 최대 65,536자가 들어 있어요. 다음 페이지는 `next_offset`을 `--offset`으로 넘겨서 읽어요. `next_offset`이 `null`이면 마지막 페이지예요.
+
+```bash
+python3 tools/subdots.py batch-status review-42 --reply "$REPLY_ID" --offset 0 --json
+```
+
+MCP에서는 `subdots_batch_status`에 `batch_id`, `reply_id`, `offset`을 전달하세요. 페이지 조회에는 대기 시간을 지정하지 않아요.
+
+### 로컬 MCP 호출
+
+로컬 MCP의 `subdots_dispatch`는 같은 JSON을 받아요. `subdots_batch_status`에는 `{"batch_id":"review-42","timeout_s":30}`을 전달하세요. 구버전 허브에서 `HUB_OUTDATED`가 나오면 허브를 업데이트하고 기존 설정으로 다시 시작하세요.
 
 세부 프로토콜 계약은 [PROTOCOL.md](PROTOCOL.md)를 참고하세요.

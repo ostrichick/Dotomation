@@ -48,7 +48,7 @@ import urllib.request
 from xml.sax.saxutils import escape as xml_escape
 
 VERSION = "1.7.1"
-DOTOMATION_REPO_URL = "https://github.com/remorser58/dotomation"
+DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
 DEFAULT_IDLE_MAX_AGE_MIN = 1440
 WGPT_MAX_INSTRUCTIONS_CHARS = 3800
 

@@ -4550,8 +4550,12 @@ class TestAstraSubagentHarnessV13(HubTestBase):
             sd.astra_profile_bundle("coordinator", mode="sub-dots")["full"],
         )
         tools = {t["name"]: t for t in by_id[2]["result"]["tools"]}
-        self.assertEqual(len(tools), 15)
-        self.assertIn("subdots_astra_profile", tools)
+        self.assertEqual(set(tools), {
+            "subdots_list_agents", "subdots_agent_status", "subdots_inbox", "subdots_mark_read",
+            "subdots_send", "subdots_steer", "subdots_await_reply", "subdots_events", "subdots_control",
+            "subdots_set_contract", "subdots_get_contract", "subdots_clear_contract", "subdots_brief",
+            "subdots_await_any", "subdots_astra_profile", "subdots_dispatch", "subdots_batch_status",
+        })
         c_props = tools["subdots_set_contract"]["inputSchema"]["properties"]
         for k in ("require_astra_ack", "read_only", "astra_role"):
             self.assertIn(k, c_props)
