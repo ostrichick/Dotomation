@@ -128,7 +128,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 DOTOMATION_REPO_URL = "https://github.com/remorser58/Dotomation"
 ASTRA_PROFILE_VERSION = "astra-v2"
 ASTRA_SOURCE_PIN = "93982d9f"

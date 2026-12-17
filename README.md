@@ -1,4 +1,4 @@
-# Dotomation (닷동화) · `v1.7`
+# Dotomation (닷동화) · `v1.8`
 
 [English](docs/i18n/README.en.md) | [日本語](docs/i18n/README.ja.md) | [한국어](docs/i18n/README.ko.md) | [简体中文](docs/i18n/README.zh-CN.md)
 
