@@ -1262,7 +1262,7 @@ class TestAntiSpinAndMcpAndMirror(HubTestBase):
         live_txt = pathlib.Path(os.path.join(self.ops_base, "live", "DOT-A", "w1.jsonl")).read_text(encoding="utf-8")
         live_obj = json.loads(live_txt.strip().splitlines()[-1])
         # w1 registered without --model: its record names the summon setting the kit asks for.
-        self.assertEqual(live_obj["model"], "requested gpt-6.3-astra ultra; runtime does not display effective")
+        self.assertEqual(live_obj["model"], "requested gpt-6.2-astra xhigh; runtime does not display effective")
         self.assertIsInstance(live_obj["evidence"], str)
         self.assertNotIn("ghp_MirSecret1234567", live_obj["evidence"])
         self.assertIn("[REDACTED]", live_obj["evidence"])
